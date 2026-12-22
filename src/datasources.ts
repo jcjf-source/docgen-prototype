@@ -55,6 +55,27 @@ export function isJsonContainer(item: Item): item is Record<string, unknown> | u
     !(item instanceof Row || item instanceof Date || item instanceof Uint8Array);
 }
 
+const XPATH_FUNCTIONS = new Set((
+  "last position count id local-name namespace-uri name string concat starts-with contains substring-before substring-after substring " +
+  "string-length normalize-space translate boolean not true false lang number sum floor ceiling round text node comment " +
+  "processing-instruction and or div mod").split(" "));
+
+/** Look for mistakes in a query without running it. Values are not known yet, so any will do. */
+export async function checkQuery(select: string): Promise<void> {
+  const { path } = splitOrderBy(select.trim());
+  if (/^(select|with|exec|execute|call)\s/i.test(path)) return;
+  if (/^\$(\.|\[|$)/.test(path)) return void new JsonPath(await inline(path, async () => [1], () => "'x'"));
+  const text = await inline(path, async () => ["x"], xpathQuote);
+  for (const m of text.replace(/'[^']*'|"[^"]*"/g, "''").matchAll(/([\w-]+)\s*\(/g)) {
+    if (!XPATH_FUNCTIONS.has(m[1]!)) throw new DocgenError(`XPath function ${m[1]} is not supported`);
+  }
+  try {
+    xpath.parse(text);
+  } catch (error) {
+    throw new DocgenError("this XPath can't be read", { cause: error });
+  }
+}
+
 /** The plain value of an element, JSON value or row. */
 export function scalar(item: Item): unknown {
   if (item === undefined) return null;

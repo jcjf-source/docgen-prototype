@@ -1,4 +1,5 @@
 /** Document generation from Word templates that use Windward-style tags. */
+export { checkTemplate, fullOutline, maskedReport, type Checked, type CheckedFile } from "./check.ts";
 export { convert, FORMATS, type Converted } from "./convert.ts";
 export { makeSource, type Source } from "./datasources.ts";
 export { Engine, type EngineOptions, type ImportInfo, type Loader, type Result } from "./engine.ts";

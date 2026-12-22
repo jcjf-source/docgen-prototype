@@ -19,6 +19,20 @@ docgen inspect template.docx         # the data sources and parameters a templat
 docgen serve --port 8080             # the web API
 ```
 
+### Check your templates first
+
+`docgen check` tells which templates will work. It goes through every tag and every branch without needing data,
+changes nothing, and makes no network connection, so confidential templates stay where they are.
+
+```
+docgen check path/to/templates                     # a folder, with the folders in it, or single files
+docgen check path/to/templates --report report.txt
+docgen inspect --tags template.docx                # every tag in full, and where it is
+```
+
+What it prints on the screen quotes your tags. The file from `--report` is meant for asking for help: it leaves out file
+names, wording and data, and replaces field names by `n1`, `n2` and so on. Read it before you share it.
+
 `-d NAME=file` gives the data source name that the template's tags use. While working on the code,
 `npm run docgen -- render ...` runs it from `src` without a build.
 
@@ -43,6 +57,7 @@ docker build -t docgen .
 docker run --rm -p 127.0.0.1:8080:8080 docgen                # the web API on http://localhost:8080
 docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/examples:/files" docgen \
     render invoice.docx -d INVOICE=invoice.xml -p discountOver=200 -o invoice.pdf
+docker run --rm --network none -v "/path/to/templates:/files:ro" docgen check /files
 ```
 
 To change the server's options, repeat the whole command, for example

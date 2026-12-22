@@ -1,0 +1,292 @@
+/**
+ * Check templates without data and without a network: look at every tag, go through every branch, and collect what is
+ * wrong or not supported. Nothing is written into the templates.
+ */
+import { checkQuery, refsIn, type Item, type Source } from "./datasources.ts";
+import { all, allW, ancestor, children, isW, parent, type Element } from "./dom.ts";
+import { Engine, type Mode } from "./engine.ts";
+import { DocgenError, errorMessage } from "./errors.ts";
+import { Formula } from "./formula.ts";
+import { Package, storyParts } from "./package.ts";
+import { DRAWING_TAG, hasContent, isMarker, markerId, parseTags, Story, type Group, type Tag } from "./tags.ts";
+
+export interface Problem {
+  message: string;
+  /** The tag as it was written, or nothing when the problem is not about one tag. */
+  tag: string;
+}
+
+export interface Outline {
+  /** For example 'body, table 1, row 3, cell 2'. */
+  place: string;
+  /** The tags there, in order; null stands for other text or pictures. */
+  tags: (Tag | null)[];
+}
+
+export interface Checked {
+  problems: Problem[];
+  outline: Outline[];
+  datasources: string[];
+  /** Variables that are used but never set, so they have to be passed as parameters. */
+  parameters: string[];
+}
+
+export async function checkTemplate(data: Uint8Array): Promise<Checked> {
+  let outline: Outline[] = [];
+  try {
+    outline = outlineOf(new Package(data));
+  } catch (error) {
+    return { problems: [{ message: describe(error), tag: "" }], outline, datasources: [], parameters: [] };
+  }
+  const tags = outline.flatMap((o) => o.tags).filter((t) => t !== null);
+  const probe = new Probe();
+  try {
+    probe.problems.push(...(await probe.render(data)).issues.filter((i) => i.message !== "the chart has no data"));
+  } catch (error) {
+    probe.problems.push({ message: describe(error), tag: "" });
+  }
+  // The engine meets a tag again for every branch around it.
+  const seen = new Map(probe.problems.map((p) => [p.message + "\n" + p.tag, p]));
+  const defined = new Set(tags.flatMap((t) => [t.get("var") || "varName1", t.get("varstatus")]).concat("series"));
+  const used = new Set(probe.refs.map((ref) => /^\s*@?([\w-]+)/.exec(ref)?.[1] ?? ""));
+  return {
+    problems: [...seen.values()], outline,
+    datasources: [...new Set(tags.map((t) => t.get("datasource")).filter(Boolean))],
+    parameters: [...used].filter((name) => name && !defined.has(name)),
+  };
+}
+
+function describe(error: unknown): string {
+  if (error instanceof DocgenError) return error.message;
+  const where = error instanceof Error ? /at (?:async )?([\w.]+)/.exec(error.stack ?? "")?.[1] : "";
+  return `the program failed${where ? ` in ${where}` : ""}: ${errorMessage(error)}`;
+}
+
+/** Runs a template with every branch once, and checks selects instead of evaluating them. */
+class Probe extends Engine {
+  readonly problems: Problem[] = [];
+  readonly refs: string[] = [];
+
+  private async attempt(tag: Tag, work: () => unknown): Promise<void> {
+    try {
+      await work();
+    } catch (error) {
+      this.problems.push({ message: describe(error), tag: tag.raw });
+    }
+  }
+
+  private async checkRef(ref: string): Promise<void> {
+    this.refs.push(ref);
+    const m = /^\s*@?[\w-]+(?:\[-?\d+\])?(?:[./]([^]*))?\s*$/.exec(ref);
+    if (!m) throw new DocgenError("this variable can't be read");
+    if (m[1]) await checkQuery(m[1].replace(/^\/+/, ""));
+  }
+
+  private async checkRefs(text: string): Promise<void> {
+    for (const ref of refsIn(text)) await this.checkRef(ref);
+  }
+
+  private async checkFormula(text: string): Promise<void> {
+    const { refs, queries } = new Formula(text).check();
+    for (const ref of refs) await this.checkRef(ref);
+    for (const query of queries) {
+      await this.checkRefs(query);
+      await checkQuery(query);
+    }
+  }
+
+  private checkTag(tag: Tag): void {
+    const report = (message: string): void => void this.problems.push({ message, tag: tag.raw });
+    const type = tag.get("type").toUpperCase();
+    if (tag.name === "out" && ["PDF", "SVG"].includes(type)) report(`out tags of type ${type} are not supported`);
+    if (tag.name === "import" && type === "PDF") report("importing a PDF is not supported");
+    if (tag.name === "foreach" && !["", "page"].includes(tag.get("break").toLowerCase())) report("this kind of break is made as a page break");
+  }
+
+  protected override async evaluate(text: string, tag: Tag, mode: Mode = "value"): Promise<Item[]> {
+    await this.attempt(tag, async () => {
+      const { kind, body } = this.classify(text, null, mode);
+      if (kind === "equation") return this.checkFormula(body);
+      if (kind === "variable") return this.checkRef(body);
+      await this.checkRefs(body);
+      if (kind === "query") await checkQuery(body);
+    });
+    return [];
+  }
+
+  /** Every variable with a path after it is taken to be a record. */
+  protected override isNode(): boolean {
+    return true;
+  }
+
+  protected override async formula(text: string, _source: Source | null): Promise<unknown> {
+    await this.checkFormula(text);
+    return true;
+  }
+
+  protected override async *choices(group: Group): AsyncGenerator<number> {
+    const { tag, separators } = group;
+    this.checkTag(tag);
+    if (tag.name === "switch") {
+      for (const marker of separators) {
+        const option = this.story.tag(marker);
+        if (option.get("defaultcase").toLowerCase() !== "true") await this.evaluate(option.select, option, "condition");
+      }
+    } else if (tag.name !== "link") {
+      await this.evaluate(tag.select, tag, tag.name === "foreach" ? "query" : "condition");
+    }
+    for (let i = tag.name === "switch" ? 1 : 0; i <= separators.length; i++) yield i;
+  }
+
+  protected override async runSingle(tag: Tag, marker: Element, p: Element, at: boolean): Promise<Element[] | { blocks: Element[] }> {
+    this.checkTag(tag);
+    let made: Element[] | { blocks: Element[] } = [];
+    await this.attempt(tag, async () => (made = await super.runSingle(tag, marker, p, at)));
+    return made;
+  }
+
+  protected override async runDrawing(tag: Tag, frame: Element): Promise<void> {
+    this.checkTag(tag);
+    await this.attempt(tag, () => super.runDrawing(tag, frame));
+  }
+}
+
+function outlineOf(pkg: Package): Outline[] {
+  return storyParts(pkg).flatMap((part) => {
+    const story = new Story(pkg.xml(part), part, false);
+    const name = part === pkg.main ? "body" : part.split("/").at(-1)!.replace(".xml", "");
+    return allW(story.root, "p").flatMap((p) => {
+      const tags: (Tag | null)[] = [];
+      for (const el of all(p, (e) => e.hasAttribute(DRAWING_TAG) || isMarker(e) || isW(e, "r"))) {
+        if (ancestor(el, "p") !== p) continue;
+        const id = el.getAttribute(DRAWING_TAG) ?? (isMarker(el) ? markerId(el) : "");
+        const tag = story.tags.get(id);
+        if (tag) tags.push(tag);
+        else if (tags.at(-1) !== null && hasContent(el)) tags.push(null);
+      }
+      return tags.some(Boolean) ? [{ place: [name, ...placeOf(p)].join(", "), tags }] : [];
+    });
+  });
+}
+
+/** Tables, rows and cells around a paragraph, from the outside in. */
+function placeOf(p: Element): string[] {
+  const names: Record<string, string> = { tbl: "table", tr: "row", tc: "cell" };
+  const out: string[] = [];
+  for (let el: Element | null = p; el; el = parent(el)) {
+    const name = names[el.localName!];
+    if (!name || !isW(el, el.localName!)) continue;
+    const same = children(parent(el)!).filter((c) => c.localName === el!.localName);
+    out.unshift(`${name} ${same.indexOf(el) + 1}`);
+  }
+  return out;
+}
+
+// ---- a report without names, wording or data ------------------------------------------------------------------------
+
+/** Attributes whose values are settings, not content. */
+const SETTINGS = new Set(["type", "enabled", "order", "break", "deleterow", "notempty", "defaultcase", "begin", "end", "step", "width", "height", "image-size"]);
+const SETTING = new RegExp("^(\\d{1,6}|true|false|on|off|engine-only|autotag-only|row|column|page|none|always|number|date|both|text|string|bitmap|" +
+  "template|base64_template|hex_template|pdf|svg|txt|html|docx|rtf|specified|specified-width|specified-height|bitmap-size|)$", "i");
+/** Names of attributes that Windward has. */
+const KNOWN = /^(select|test|value|condition|url|display|format|pattern|var|varstatus|datasource|nickname|description|default|error-handling|name|graph\d+[a-z\d-]*)$/;
+const EXPRESSIONS = /^(select|test|value|condition|url|display|graph[\w-]*select)$/;
+/** Words that number and date formats are made of. Any other word there is shown on the page, so it is left out. */
+const FORMAT_WORD = /^(category|format|type|decimals|negformat|currency|number|percentage|percent|date|time|custom|general|text|d+|m+|y+|h+|s+|am|pm|a|p|red|blue|green|black)$/i;
+const WORDS = new Set(("and or div mod not true false null order by asc ascending desc descending as cellcolor").split(" "));
+
+/** Replaces names by n1, n2 and so on, the same name always by the same number. */
+export class Mask {
+  private readonly names = new Map<string, string>();
+
+  name(text: string): string {
+    if (!this.names.has(text)) this.names.set(text, `n${this.names.size + 1}`);
+    return this.names.get(text)!;
+  }
+
+  /** Keep the shape of an expression: operators, functions, short numbers and quotes. */
+  expression(text: string): string {
+    if (/^\s*!?\s*(select|with|exec|execute|call)\s/i.test(text)) return "SQL";
+    const tokens = /("(?:\\"|[^"])*"|'(?:\\'|[^'])*')|([\p{L}_][\p{L}\p{N}_-]*)(\s*\(|::)?|(\d+)|([\s=<>!|&+*/%^(){}[\],;:.@$-])|([^])/gu;
+    return [...text.matchAll(tokens)].map(([, quoted, name, call, number, symbol]) => {
+      if (quoted) return quoted.length > 2 ? (/[/$(]/.test(quoted) ? quoted[0]! + this.expression(quoted.slice(1, -1)) + quoted[0]! : `${quoted[0]}x${quoted[0]}`) : quoted;
+      if (name) return (call && /^[\w-]+$/.test(name) && isFunction(name)) || WORDS.has(name.toLowerCase()) ? name + (call ?? "") : this.name(name) + (call ?? "");
+      if (number) return number.length > 2 ? "999" : number;
+      return symbol ?? "?";
+    }).join("");
+  }
+
+  tag(tag: Tag): string {
+    const attrs = [...tag.attrs].map(([key, value]) => {
+      const shown = SETTINGS.has(key) ? (SETTING.test(value) ? value : "x")
+        : key === "format" || key === "pattern" ? value.replace(/"[^"]*"/g, '"x"').replace(/\p{L}+/gu, (w) => (FORMAT_WORD.test(w) ? w : "x")).replace(/[^\s\w#,.:;%$()/\\"~[\]*-]/g, "?")
+          : ["var", "varstatus", "datasource"].includes(key) ? value && this.name(value)
+            : EXPRESSIONS.test(key) ? this.select(value) : "x";
+      return ` ${KNOWN.test(key) || SETTINGS.has(key) ? key : "x"}="${shown}"`;
+    });
+    return `<${tag.closing ? "/" : ""}wr:${tag.name}${attrs.join("")}>`;
+  }
+
+  /** A select can be plain text, which is wording; keep only the variables in it. */
+  private select(value: string): string {
+    const plain = value.trim().startsWith("'") || !/[=!/${}()[\]]/.test(value);
+    if (!plain) return this.expression(value);
+    return (value.trim().startsWith("'") ? "'" : "") + (refsIn(value).map((r) => `x\${${this.expression(r)}}`).join("") || "x");
+  }
+
+  message(text: string): string {
+    const tags: string[] = [];
+    // Tags first, because they contain quotes themselves. Then everything between the first quote and the last goes.
+    let out = text;
+    for (const tag of parseTags(text)) out = out.replace(tag.raw, () => `\u0000${tags.push(this.tag(tag)) - 1}\u0000`);
+    return out.replace(/ in equation: [^]*$/, " in an equation").replace(/\$\{[^}]*\}/g, "${...}").replace(/['"][^]*['"]/, "'...'").replace(/\u0000(\d+)\u0000/g, (_, i: string) => tags[Number(i)]!);
+  }
+}
+
+let functions: ReadonlySet<string> | undefined;
+/** Names before a bracket are functions, but one that nobody knows could be a word from the template. */
+function isFunction(name: string): boolean {
+  functions ??= new Set(
+    ("last position count id local-name namespace-uri name string concat starts-with contains substring-before substring-after substring string-length " +
+      "normalize-space translate boolean number sum floor ceiling round text node comment lang data upper-case lower-case matches replace tokenize ends-with " +
+      "string-join distinct-values exists empty format-number format-date current-date avg min max abs self child parent ancestor descendant " +
+      "following-sibling preceding-sibling following preceding attribute ancestor-or-self descendant-or-self").split(" "));
+  return functions.has(name.toLowerCase()) || /^[A-Z][A-Z0-9._]*$/.test(name);
+}
+
+export interface CheckedFile extends Checked {
+  file: string;
+}
+
+const outlineText = (outline: Outline[], show: (tag: Tag) => string): string =>
+  outline.map(({ place, tags }) => `${place}: ${tags.map((t) => (t ? show(t) : "...")).join(" ")}`).join("\n");
+
+/** Every tag of a template as it is written, with where it is. Other text is shown as '...'. */
+export const fullOutline = (checked: Checked): string => outlineText(checked.outline, (tag) => tag.raw);
+
+/** What can be shared: no file names, wording, field names or data. */
+export function maskedReport(files: CheckedFile[], version: string): string {
+  const mask = new Mask();
+  const good = files.filter((f) => !f.problems.length).length;
+  const out = [
+    `docgen ${version}: ${files.length} templates checked, ${good} without problems.`,
+    "File names, wording and data are left out. Field names are replaced by n1, n2 and so on; names of functions are kept.", "",
+  ];
+  const shapes = new Map<string, number>();
+  for (const [i, f] of files.entries()) {
+    const tags = f.outline.flatMap((o) => o.tags).filter((t) => t !== null);
+    // Numbers start again for each shape, so that equal shapes look equal.
+    for (const tag of tags) if (!tag.closing) shapes.set(new Mask().tag(tag), (shapes.get(new Mask().tag(tag)) ?? 0) + 1);
+    out.push(`Template ${i + 1}: ${tags.length} tags, ${f.problems.length ? `${f.problems.length} problems` : "no problems"}`);
+    for (const p of f.problems) {
+      const tag = p.tag && parseTags(p.tag)[0];
+      out.push(`  - ${mask.message(p.message)}${tag ? `\n    in ${mask.tag(tag)}` : ""}`);
+    }
+  }
+  out.push("", "Kinds of tags, with how often they occur:");
+  for (const [shape, count] of [...shapes].sort((a, b) => b[1] - a[1])) out.push(`${String(count).padStart(5)}  ${shape}`);
+  for (const [i, f] of files.entries()) {
+    if (f.problems.length && f.outline.length) out.push("", `Layout of template ${i + 1}:`, outlineText(f.outline, (tag) => mask.tag(tag)));
+  }
+  return out.join("\n") + "\n";
+}

@@ -10,8 +10,8 @@
 import { decodeXML } from "entities";
 
 import {
-  after, all, allW, ancestor, append, before, child, children, copy, firstW, getW, is, isW, makeW, MC, parent, remove,
-  setText, WP, type Element,
+  after, all, allW, ancestor, append, before, child, children, copy, firstW, getW, is, isW, makeW, MC, next, parent, previous, remove,
+  setText, W, WP, type Element,
 } from "./dom.ts";
 import { DocgenError } from "./errors.ts";
 
@@ -21,9 +21,11 @@ export const DRAWING_TAG = "docgen-tag";
 /** On a paragraph: a control tag was here, or an out tag was here. */
 export const CONTROL = "docgen-control";
 export const OUTPUT = "docgen-output";
+/** On a table row: the row only carries tags and is never output. */
+export const SYNTHETIC = "docgen-synthetic";
 
-const TAG = /<(\/?)wr:(\w+)((?:\s+[\w:.-]+\s*=\s*(?:'[^']*'|"[^"]*"))*)\s*(\/?)>/g;
-const ATTR = /([\w:.-]+)\s*=\s*(?:'([^']*)'|"([^"]*)")/g;
+const TAG = /<(\/?)wr:(\w+)((?:\s+[\w:.-]+\s*=\s*(?:'(?:\\'|[^'])*'|"(?:\\"|[^"])*"))*)\s*(\/?)>/g;
+const ATTR = /([\w:.-]+)\s*=\s*(?:'((?:\\'|[^'])*)'|"((?:\\"|[^"])*)")/g;
 const PAIRED = new Set(["foreach", "if", "switch", "link"]);
 const SEPARATORS: Record<string, string> = { else: "if", case: "switch" };
 const BLOCKS = ["body", "tc", "txbxContent", "hdr", "ftr", "footnote", "endnote", "comment"];
@@ -78,7 +80,7 @@ const straighten = (text: string): string => text.replace(/[\u2018\u2019]/g, "'"
 
 export function parseTags(text: string): Tag[] {
   return [...straighten(text).matchAll(TAG)].map((m) => {
-    const attrs = new Map([...m[3]!.matchAll(ATTR)].map((a) => [a[1]!.toLowerCase(), decodeXML(a[2] ?? a[3] ?? "")]));
+    const attrs = new Map([...m[3]!.matchAll(ATTR)].map((a) => [a[1]!.toLowerCase(), decodeXML(a[2]?.replaceAll("\\'", "'") ?? a[3]?.replaceAll('\\"', '"') ?? "")]));
     return new Tag(m[2]!.toLowerCase(), attrs, Boolean(m[1]), m[0]);
   });
 }
@@ -91,8 +93,13 @@ export class Story {
   readonly part: string;
   readonly tags = new Map<string, Tag>();
   private readonly groups: Group[] = [];
+  /** Where each marker was in the template. */
+  private readonly order = new Map<Element, number>();
+  /** Markers, or the paragraphs made for them, that were moved out of an element: that element and the marker. */
+  private readonly moved = new Map<Element, { from: Element; marker: Element }>();
 
-  constructor(root: Element, part: string) {
+  /** Without pair, tags are only found, not matched up, so a template with mistakes can be looked at too. */
+  constructor(root: Element, part: string, pair = true) {
     this.root = root;
     this.part = part;
     this.dropFallbacks();
@@ -101,8 +108,12 @@ export class Story {
     for (const p of allW(root, "p")) this.plainText(p);
     this.drawings();
     this.unwrap();
+    if (!pair) return;
+    markersIn(this.root).forEach((m, i) => this.order.set(m, i));
     this.pair();
     for (const group of this.groups) this.place(group);
+    this.checkNesting();
+    for (const row of allW(this.root, "tr")) this.spill(row);
   }
 
   tag(marker: Element): Tag {
@@ -303,7 +314,7 @@ export class Story {
     } else if (isBlock(common)) {
       for (const m of markers) this.lift(m, common, m === group.close);
     } else {
-      for (const m of markers) moveOut(m, childOf(common, m), m === group.close);
+      for (const m of markers) this.moveOut(m, childOf(common, m), m === group.close);
     }
   }
 
@@ -311,20 +322,85 @@ export class Story {
   private lift(marker: Element, block: Element, isClose: boolean): void {
     const holder = childOf(block, marker);
     if (isW(holder, "p")) {
-      moveOut(marker, childOf(holder, marker), isClose);
+      this.moveOut(marker, childOf(holder, marker), isClose);
     } else {
       const p = makeW(holder, "p");
-      if (isClose) after(holder, p);
-      else before(holder, p);
+      this.putBeside(holder, p, marker, isClose);
       append(p, marker);
+    }
+  }
+
+  private moveOut(marker: Element, wrapper: Element, isClose: boolean): void {
+    if (wrapper !== marker) this.putBeside(wrapper, marker, marker, isClose);
+  }
+
+  /** Put el before or after from. Markers that were moved out of the same element keep their order. */
+  private putBeside(from: Element, el: Element, marker: Element, isAfter: boolean): void {
+    const precedes = (other: Element): boolean => {
+      const moved = this.moved.get(other);
+      return moved?.from === from && (this.order.get(moved.marker)! < this.order.get(marker)!) === isAfter;
+    };
+    const step = isAfter ? next : previous;
+    let at = from;
+    for (let n = step(at); n && precedes(n); n = step(at)) at = n;
+    if (isAfter) after(at, el);
+    else before(at, el);
+    this.moved.set(el, { from, marker });
+  }
+
+  /**
+   * A row can end with tags for the rows below it, as in 'Phone | 123 [:if][if]'. The second 'if' is about the next row,
+   * not this one, so such tags get a row of their own.
+   */
+  private spill(row: Element): void {
+    const things = all(row, (el) => isMarker(el) || (isW(el, "r") && hasContent(el)));
+    const spansRows = (el: Element): boolean => {
+      const group = isMarker(el) ? this.tag(el).group : null;
+      return Boolean(group?.inRows) && ancestor(el, "tr") === row &&
+        ancestor(group!.open, "tr") !== ancestor(group!.close, "tr");
+    };
+    const last = things.findLastIndex((el) => !spansRows(el));
+    const end = things.slice(last + 1);
+    if (last >= 0 && end.some((m) => this.tag(m).group!.open === m)) after(row, tagRow(end));
+  }
+
+  /** Report pairs that overlap, for example when one closes and another opens in the same cell of a table. */
+  private checkNesting(): void {
+    const open: Group[] = [];
+    for (const marker of markersIn(this.root)) {
+      const { group } = this.tag(marker);
+      if (!group) continue;
+      if (marker === group.open) open.push(group);
+      else if (open.at(-1) !== group) throw overlap(open.at(-1)?.tag ?? group.tag, group.tag);
+      else if (marker === group.close) open.pop();
     }
   }
 }
 
-function moveOut(marker: Element, wrapper: Element, isClose: boolean): void {
-  if (wrapper === marker) return;
-  if (isClose) after(wrapper, marker);
-  else before(wrapper, marker);
+/** Move markers into a new row that has nothing else. */
+export function tagRow(markers: Element[]): Element {
+  const [row, cell, p] = ["tr", "tc", "p"].map((name) => makeW(markers[0]!, name)) as [Element, Element, Element];
+  row.setAttribute(SYNTHETIC, "1");
+  append(row, cell);
+  append(cell, p);
+  for (const m of markers) {
+    ancestor(m, "p")!.setAttribute(CONTROL, "1");
+    append(p, m);
+  }
+  return row;
+}
+
+const CONTENT = new Set(["drawing", "pict", "object", "sym", "br", "tab", "fldChar", "footnoteReference", "endnoteReference", "ptab", "cr"]);
+
+/** Whether something would be visible: text, a picture, a break and so on. */
+export function hasContent(el: Element): boolean {
+  return all(el).some((e) => (isW(e, "t") && Boolean(e.textContent)) || (e.namespaceURI === W && CONTENT.has(e.localName!) && !isW(parent(e), "tabs")));
+}
+
+/** The error for two pairs of tags that can't be processed one inside the other. */
+export function overlap(a: Tag, b: Tag): DocgenError {
+  return new DocgenError(`${a.raw} and ${b.raw} overlap: one begins or ends in a table row or cell that the other only partly covers. ` +
+    "Move the opening and closing tags of each into the same row, or both outside the table");
 }
 
 const isBlock = (el: Element | null): boolean => BLOCKS.some((n) => isW(el, n));
