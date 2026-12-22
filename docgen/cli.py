@@ -1,6 +1,7 @@
 """Command line: docgen render ... and docgen serve ..."""
 import argparse
 import logging
+import signal
 import sys
 from pathlib import Path
 
@@ -61,6 +62,8 @@ def show(args):
 def serve(args):
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     server = make_server(args.host, args.port, args.files, args.allow_sql)
+    # As the first process in a container, Python would otherwise ignore 'docker stop'.
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
     print(f"listening on http://{args.host}:{args.port}/v2/")
     try:
         server.serve_forever()

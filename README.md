@@ -29,6 +29,24 @@ result = Engine({"MY_DATA": source}, {"customerId": 7}).render(open("template.do
 open("out.docx", "wb").write(result.data)
 ```
 
+## Docker
+
+The image includes LibreOffice, fonts and everything else that is needed.
+
+```
+docker build -t docgen .
+docker run --rm -p 127.0.0.1:8080:8080 docgen                # the web API on http://localhost:8080
+docker run --rm --user "$(id -u):$(id -g)" -v "$PWD/examples:/files" docgen \
+    render invoice.docx -d INVOICE=invoice.xml -p discountOver=200 -o invoice.pdf
+```
+
+To change the server's options, repeat the whole command, for example
+`docgen serve --host 0.0.0.0 --allow-sql`. Because the API has no login, `127.0.0.1:` in `-p` keeps it on this
+computer; remove it only on a network you trust.
+
+PostgreSQL and MySQL drivers are included. For SQL Server, build with `--build-arg EXTRAS=sqlserver` and add
+Microsoft's ODBC driver 18, which has its own licence terms, in an image based on this one.
+
 ## Web API
 
 Existing callers change only the server address. These work: `POST /v2/document`, `/v2/metrics` and `/v2/tagtree`;
