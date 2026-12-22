@@ -3,6 +3,8 @@
 Generates documents from Word templates that contain Windward (Apryse Fluent) tags. It reads the same
 templates and data, and its web API has the same addresses and message format as Windward's RESTful engine v2.
 
+It also fills ordinary Word files and PDF forms that have no Windward tags; see [below](#templates-without-windward-tags).
+
 This is an independent prototype. It contains no Windward code and is not connected with Windward or Apryse.
 
 ## Try it
@@ -76,11 +78,31 @@ The server has **no login**, so it listens only on this computer unless you pass
 (`--files FOLDER`) and connecting to databases (`--allow-sql`) are off until you turn them on. Addresses such as
 `https:` or S3 are not read; send the template and data in the request.
 
+## Templates without Windward tags
+
+Blanks are filled with the data or parameter that has the same name:
+
+| In the template | Example |
+|---|---|
+| Word merge fields | `MERGEFIELD First_Name`, with the `\@`, `\#`, `\*`, `\b` and `\f` switches; `TableStart:Lines` ... `TableEnd:Lines` repeats |
+| Placeholders typed as text | `{{name}}`, `<<name>>`, `«name»`, `${name}` |
+| Repeats and conditions | `{{#lines}}` ... `{{/lines}}` for each record, or if the value is true; `{{^lines}}` for the opposite; `{{else}}` |
+| Word content controls | by their Tag or Title: text, tick box, drop-down list, date. Left alone in templates with Windward tags |
+| Word legacy form fields | by their bookmark name |
+| PDF forms | text, tick box, radio button and list fields, by field name; output as pdf, png or jpg |
+
+- Capitals, spaces and punctuation in names don't matter. `customer.name` says which name, if there are several.
+- A blank whose name isn't in the data, or is there in more than one place, stays as it is and is reported.
+- SQL data has to come from a dataset, because a name alone doesn't say what to select.
+- Merge fields inside another field, such as `IF`, are reported and not filled. So are letters outside the Western
+  European set in PDF fields, which show as `?`.
+- A flat PDF, without form fields, can't be filled.
+
 ## What is supported
 
 | Area | Works | Not yet |
 |---|---|---|
-| Templates | Word `.docx`, `.dotx`, `.docm`; tags as fields, content controls, plain text, or alt text on charts and pictures; body, headers, footers, notes, text boxes | Excel, PowerPoint, HTML |
+| Templates | PDF forms; Word `.docx`, `.dotx`, `.docm`; tags as fields, content controls, plain text, or alt text on charts and pictures; body, headers, footers, notes, text boxes | Excel, PowerPoint, HTML |
 | Tags | `out`, `forEach`, `if`/`else`, `switch`/`case`, `set`, `query`, `import`, `link`, `bookmark`, `chart` | PDF and SVG in `out`, PDF `import`, `order='column'` beyond one row, combined charts |
 | Data | XML (XPath, `order by`), JSON (JsonPath), SQL, parameters, datasets | OData, Salesforce, XSD schemas |
 | Equations | 100 functions, covering most of Windward's list | The rest give an error that names the function |

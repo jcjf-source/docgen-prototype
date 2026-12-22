@@ -16,6 +16,8 @@ export interface Source {
   query(select: string, resolve: Resolve): Promise<Item[]>;
   /** Evaluate a path relative to an item that query() returned. */
   child(item: Item, path: string, resolve: Resolve): Promise<Item[]>;
+  /** All the data, for finding values by name. SQL has none, because it needs a select. */
+  readonly root?: Item;
   close?(): Promise<void>;
 }
 
@@ -152,7 +154,7 @@ function xpathQuote(text: string): string {
 
 export class XmlSource implements Source {
   readonly kind = "xml";
-  private readonly root: Element;
+  readonly root: Element;
   private readonly namespaces: Record<string, string> = {};
 
   constructor(data: Uint8Array | string) {
@@ -324,7 +326,7 @@ export class JsonPath {
 
 export class JsonSource implements Source {
   readonly kind = "json";
-  private readonly root: unknown;
+  readonly root: Item;
 
   constructor(data: Uint8Array | string) {
     try {

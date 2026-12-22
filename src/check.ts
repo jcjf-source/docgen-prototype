@@ -7,8 +7,9 @@ import { all, allW, ancestor, children, isW, parent, type Element } from "./dom.
 import { Engine, type Mode } from "./engine.ts";
 import { DocgenError, errorMessage } from "./errors.ts";
 import { Formula } from "./formula.ts";
-import { Package, storyParts } from "./package.ts";
-import { DRAWING_TAG, hasContent, isMarker, markerId, parseTags, Story, type Group, type Tag } from "./tags.ts";
+import { hasWindwardTags, Package, storyParts } from "./package.ts";
+import { isPdf, NO_FIELDS, pdfFieldNames } from "./pdf.ts";
+import { DRAWING_TAG, hasContent, isMarker, markerId, parseTags, Story, Tag, type Group } from "./tags.ts";
 
 export interface Problem {
   message: string;
@@ -34,11 +35,13 @@ export interface Checked {
 export async function checkTemplate(data: Uint8Array): Promise<Checked> {
   let outline: Outline[] = [];
   try {
+    if (isPdf(data)) return await checkPdf(data);
     outline = outlineOf(new Package(data));
   } catch (error) {
     return { problems: [{ message: describe(error), tag: "" }], outline, datasources: [], parameters: [] };
   }
   const tags = outline.flatMap((o) => o.tags).filter((t) => t !== null);
+  if (!tags.length) return { problems: [], outline, datasources: [], parameters: [] };
   const probe = new Probe();
   try {
     probe.problems.push(...(await probe.render(data)).issues.filter((i) => i.message !== "the chart has no data"));
@@ -54,6 +57,13 @@ export async function checkTemplate(data: Uint8Array): Promise<Checked> {
     datasources: [...new Set(tags.map((t) => t.get("datasource")).filter(Boolean))],
     parameters: [...used].filter((name) => name && !defined.has(name)),
   };
+}
+
+async function checkPdf(data: Uint8Array): Promise<Checked> {
+  const names = await pdfFieldNames(data);
+  if (!names.length) throw new DocgenError(NO_FIELDS);
+  const outline = names.map((name) => ({ place: "form", tags: [new Tag("blank", new Map([["name", name]]), false, name)] }));
+  return { problems: [], outline, datasources: [], parameters: [] };
 }
 
 function describe(error: unknown): string {
@@ -114,6 +124,9 @@ class Probe extends Engine {
     return [];
   }
 
+  /** There is no data, so blanks stay as they are. */
+  protected override blankValue(): undefined {}
+
   /** Every variable with a path after it is taken to be a record. */
   protected override isNode(): boolean {
     return true;
@@ -132,7 +145,7 @@ class Probe extends Engine {
         const option = this.story.tag(marker);
         if (option.get("defaultcase").toLowerCase() !== "true") await this.evaluate(option.select, option, "condition");
       }
-    } else if (tag.name !== "link") {
+    } else if (tag.name !== "link" && tag.name !== "section") {
       await this.evaluate(tag.select, tag, tag.name === "foreach" ? "query" : "condition");
     }
     for (let i = tag.name === "switch" ? 1 : 0; i <= separators.length; i++) yield i;
@@ -152,8 +165,9 @@ class Probe extends Engine {
 }
 
 function outlineOf(pkg: Package): Outline[] {
+  const fillControls = !hasWindwardTags(pkg);
   return storyParts(pkg).flatMap((part) => {
-    const story = new Story(pkg.xml(part), part, false);
+    const story = new Story(pkg.xml(part), part, fillControls, false);
     const name = part === pkg.main ? "body" : part.split("/").at(-1)!.replace(".xml", "");
     return allW(story.root, "p").flatMap((p) => {
       const tags: (Tag | null)[] = [];
@@ -220,7 +234,7 @@ export class Mask {
     const attrs = [...tag.attrs].map(([key, value]) => {
       const shown = SETTINGS.has(key) ? (SETTING.test(value) ? value : "x")
         : key === "format" || key === "pattern" ? value.replace(/"[^"]*"/g, '"x"').replace(/\p{L}+/gu, (w) => (FORMAT_WORD.test(w) ? w : "x")).replace(/[^\s\w#,.:;%$()/\\"~[\]*-]/g, "?")
-          : ["var", "varstatus", "datasource"].includes(key) ? value && this.name(value)
+          : ["var", "varstatus", "datasource", "name", "title"].includes(key) ? value && this.name(value)
             : EXPRESSIONS.test(key) ? this.select(value) : "x";
       return ` ${KNOWN.test(key) || SETTINGS.has(key) ? key : "x"}="${shown}"`;
     });

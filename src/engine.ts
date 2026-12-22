@@ -1,6 +1,7 @@
 /** Merge a Word template with data. */
 import { imageSize } from "image-size";
 
+import { blankText, fillControl, fillFormField } from "./blanks.ts";
 import { fillChart, type Series } from "./charts.ts";
 import {
   isJsonContainer, JsonPath, refsIn, replaceRefs, scalar, type Item, type Source, type SourceKind,
@@ -14,7 +15,9 @@ import { formatDate, formatNumber, parseFormat, toDate, toNumber, toText } from 
 import { flatten, Formula, truthy } from "./formula.ts";
 import { htmlRuns, isUrl, putProperty } from "./html.ts";
 import { copyPartRels, importBlocks } from "./merge.ts";
-import { Package, storyParts } from "./package.ts";
+import { findByName, isContainer, isYes, records, type Scope } from "./names.ts";
+import { hasWindwardTags, Package, storyParts } from "./package.ts";
+import { fillPdf, isPdf } from "./pdf.ts";
 import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, Story, SYNTHETIC, tagRow, type Group, type Tag } from "./tags.ts";
 
 const EMU_PER_TWIP = 635;
@@ -44,7 +47,7 @@ export interface ImportInfo {
 }
 
 export interface Result {
-  /** The merged .docx file. */
+  /** The merged .docx file, or the filled PDF form when the template is a PDF. */
   data: Uint8Array;
   issues: Issue[];
   imports: ImportInfo[];
@@ -77,6 +80,11 @@ export class Engine {
   protected pkg!: Package;
   protected story!: Story;
   private cells: Cell[] = [];
+  /** The records that enclosing loops are at, the innermost last. */
+  private readonly context: Item[] = [];
+  private tagCount = 0;
+  /** In a Windward template, other content controls are for the reader to fill in, so they are left alone. */
+  private windward = false;
   private depth = 0;
 
   constructor(options: EngineOptions = {}) {
@@ -88,15 +96,23 @@ export class Engine {
     }
   }
 
-  /** Merge one template. Use a new Engine for each document. */
+  /** Merge one template, a Word document or a PDF form. Use a new Engine for each document. */
   async render(template: Uint8Array): Promise<Result> {
     for (const [name, { source, select }] of Object.entries(this.datasets)) {
       const from = this.source(source);
       this.variables.set(name, { items: await from.query(select, this.resolve), source: from });
       if (!this.sources.has(name)) this.sources.set(name, from);
     }
+    if (isPdf(template)) return { data: await this.pdf(template), issues: this.issues, imports: this.imports };
     const pkg = new Package(template);
+    this.windward = hasWindwardTags(pkg);
     await this.renderPackage(pkg);
+    if (!this.tagCount) {
+      this.issues.push({
+        type: "Verify", tag: "",
+        message: "nothing was filled in, because the template has no tags, merge fields, form fields, named content controls or {{name}} placeholders",
+      });
+    }
     return { data: pkg.save(), issues: this.issues, imports: this.imports };
   }
 
@@ -106,14 +122,18 @@ export class Engine {
     const outer = { pkg: this.pkg, story: this.story, cells: this.cells };
     this.pkg = pkg;
     for (const part of storyParts(pkg)) await this.renderStory(part);
+    // Word would ask to reconnect to the mail merge's own data.
+    for (const part of pkg.related(pkg.main, "/settings")) if (pkg.has(part)) allW(pkg.xml(part), "mailMerge").forEach(remove);
     Object.assign(this, outer);
     this.depth -= 1;
   }
 
   private async renderStory(part: string): Promise<void> {
     const root = this.pkg.xml(part);
-    this.story = new Story(root, part);
+    this.story = new Story(root, part, !this.windward);
     this.cells = [];
+    this.tagCount += this.story.tags.size;
+    for (const { tag, message } of this.story.problems) this.issue("Verify", message, tag);
     if (!this.story.tags.size) return;
     const isMain = part === this.pkg.main;
     const tops = isMain ? [child(root, "body")!] : isW(root, "footnotes") || isW(root, "endnotes") ? children(root) : [root];
@@ -231,6 +251,82 @@ export class Engine {
     return select.trim().startsWith("!") || truthy(value); // a query asks only whether something was found
   }
 
+  // ---- blanks that have only a name -----------------------------------------------------------------
+
+  /** Where to look for a name: the current records, then variables, then the data sources. */
+  private scopes(): Scope[] {
+    const current = [...this.context].reverse().map((item) => ({ items: [item] }));
+    const variables = [...this.variables].map(([name, { items, index }]) => ({ name, items: index === undefined ? items : [items[index]] }));
+    const sources = [...this.sources].flatMap(([name, { root }]) => (root === undefined ? [] : [{ name, items: [root] }]));
+    return [...current, ...variables, ...sources];
+  }
+
+  /** The value for a blank, or undefined, with an issue, when it has to stay as it is. */
+  protected blankValue(names: string[], raw: string): unknown {
+    const report = (type: IssueType, message: string): void => void this.issues.push({ type, message, tag: raw });
+    let found: Item[] | null = null;
+    try {
+      const scopes = this.scopes();
+      for (const name of names) found ??= name ? findByName(name, scopes) : null;
+    } catch (error) {
+      if (!(error instanceof DocgenError)) throw error;
+      report("Select", error.message);
+      return undefined;
+    }
+    if (!found?.length) {
+      report("NodeDoesNotExist", `the data has nothing named '${names[0]}', so this was left as it is`);
+      return undefined;
+    }
+    if (isContainer(found[0])) {
+      report("Select", `'${names[0]}' is a group of values in the data, not one value, so this was left as it is`);
+      return undefined;
+    }
+    if (found.length > 1) report("Select", `the data has ${found.length} values for '${names[0]}'; the first was used`);
+    return scalar(found[0]);
+  }
+
+  private blank(tag: Tag, marker: Element, at: Place): Element[] {
+    const original = this.story.originals.get(markerId(marker))?.map(clone);
+    const asItWas = (): Element[] => original ?? textRuns(tag.raw, at.near, at.format);
+    const value = this.blankValue([tag.get("name"), tag.get("title")], tag.raw);
+    if (value === undefined) return asItWas();
+    const runs = (text: string, format: Element | null): Element[] => textRuns(text, at.near, format);
+    try {
+      if (original && tag.get("control")) fillControl(original[0]!, value, runs);
+      else if (original && tag.get("form")) return fillFormField(original, tag.get("form"), value, runs);
+      else return runs(blankText(tag, value), at.format);
+      return original;
+    } catch (error) {
+      if (!(error instanceof DocgenError)) throw error;
+      this.issue("Type", error.message, tag);
+      return this.story.originals.get(markerId(marker))!.map(clone);
+    }
+  }
+
+  private pdf(template: Uint8Array): Promise<Uint8Array> {
+    // Names from form designers look like 'form1[0].page1[0].LastName[0]', so the last part alone also counts.
+    const value = (name: string): unknown => this.blankValue([name, name.split(".").at(-1)!], name);
+    return fillPdf(template, value, (tag, message) => this.issues.push({ type: "Type", message, tag }));
+  }
+
+  /** {{#name}} or TableStart:name: once for each record, or once if the value is true. */
+  private async *section(group: Group): AsyncGenerator<number> {
+    const { tag, separators } = group;
+    const name = tag.get("name");
+    const found = findByName(name, this.scopes());
+    if (!found) this.issue("NodeDoesNotExist", `the data has nothing named '${name}'`, tag);
+    const items = records(found ?? []).filter((item) => isContainer(item) || (scalar(item) !== null && scalar(item) !== ""));
+    const only = items.length === 1 && !isContainer(items[0]) ? scalar(items[0]) : null;
+    const no = only !== null && !isYes(only) && !truthy(only);
+    const shown = tag.get("inverse") ? items.length > 0 && !no ? [] : [null] : no ? [] : items;
+    for (const item of shown) {
+      if (item !== null) this.context.push(item);
+      yield 0;
+      if (item !== null) this.context.pop();
+    }
+    if (!shown.length && separators.length) yield 1;
+  }
+
   private issue(type: IssueType, message: string, tag: Tag): void {
     this.issues.push({ type, message, tag: tag.raw });
   }
@@ -242,6 +338,8 @@ export class Engine {
     const { tag, separators } = group;
     if (tag.name === "foreach") {
       yield* this.loop(tag);
+    } else if (tag.name === "section") {
+      yield* this.section(group);
     } else if (tag.name === "if") {
       if (await this.condition(tag.select, tag)) yield 0;
       else if (separators.length) yield 1;
@@ -275,7 +373,9 @@ export class Engine {
     for (let i = begin, count = 1; i <= end; i += step, count++) {
       this.variables.set(name, { items, index: i, source });
       if (status) this.variables.set(status, { items: [{ index: i, count, first: count === 1, last: i + step > end }] });
+      this.context.push(items[i]);
       yield 0;
+      this.context.pop();
     }
     for (const [n, variable] of saved) {
       if (variable) this.variables.set(n, variable);
@@ -458,6 +558,9 @@ export class Engine {
       case "import":
         mark(p, OUTPUT);
         return this.import(tag, at);
+      case "blank":
+        mark(p, OUTPUT);
+        return this.blank(tag, marker, at);
       case "bookmark": {
         const name = toText(await this.value(tag.select || tag.get("name"), tag)).replace(/[^\p{L}\p{N}_]/gu, "_").slice(0, 40);
         const id = String(100_000 + Number(markerId(marker)));

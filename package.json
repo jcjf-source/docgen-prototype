@@ -28,6 +28,7 @@
     "docgen": "node --disable-warning=ExperimentalWarning src/cli.ts"
   },
   "dependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
     "@xmldom/xmldom": "^0.9.12",
     "entities": "^9.0.0",
     "fflate": "^0.8.4",

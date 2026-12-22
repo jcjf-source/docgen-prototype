@@ -6,6 +6,8 @@
  *   content controls: the tag is in the control's Tag property
  *   plain text:       <wr:out select='...'/> typed into the document
  *   drawings:         the tag is in the alt text of a chart or picture
+ *
+ * Blanks that have only a name, such as merge fields and {{name}}, are found too; see blanks.ts.
  */
 import { decodeXML } from "entities";
 
@@ -13,6 +15,7 @@ import {
   after, all, allW, ancestor, append, before, child, children, copy, firstW, getW, is, isW, makeW, MC, next, parent, previous, remove,
   setText, W, WP, type Element,
 } from "./dom.ts";
+import { controlTag, FIELD, fieldTag, mayHaveBlanks, placeholders } from "./blanks.ts";
 import { DocgenError } from "./errors.ts";
 
 const MARKER_NS = "urn:docgen:marker";
@@ -26,11 +29,13 @@ export const SYNTHETIC = "docgen-synthetic";
 
 const TAG = /<(\/?)wr:(\w+)((?:\s+[\w:.-]+\s*=\s*(?:'(?:\\'|[^'])*'|"(?:\\"|[^"])*"))*)\s*(\/?)>/g;
 const ATTR = /([\w:.-]+)\s*=\s*(?:'((?:\\'|[^'])*)'|"((?:\\"|[^"])*)")/g;
-const PAIRED = new Set(["foreach", "if", "switch", "link"]);
-const SEPARATORS: Record<string, string> = { else: "if", case: "switch" };
+const PAIRED = new Set(["foreach", "if", "switch", "link", "section"]);
+const SEPARATORS: Record<string, string> = { else: "if", case: "switch", otherwise: "section" };
 const BLOCKS = ["body", "tc", "txbxContent", "hdr", "ftr", "footnote", "endnote", "comment"];
 
 export const isPaired = (tag: Tag): boolean => PAIRED.has(tag.name);
+const closerOf = (tag: Tag): string =>
+  tag.name !== "section" ? `</wr:${tag.name}>` : tag.raw.startsWith("{{") ? `{{/${tag.get("name")}}}` : `TableEnd:${tag.get("name")}`;
 export const isMarker = (el: Element | null | undefined): el is Element => is(el, MARKER_NS, "tag");
 export const markerId = (el: Element): string => el.getAttribute("id") ?? "";
 export const markersIn = (el: Element): Element[] => all(el, isMarker);
@@ -85,6 +90,14 @@ export function parseTags(text: string): Tag[] {
   });
 }
 
+/** A complex field that is being read. */
+interface Field {
+  runs: Element[];
+  code: string;
+  inResult: boolean;
+  format?: Element;
+}
+
 const unescapeField = (text: string): string => text.replace(/\\([\\"])/g, "$1");
 
 /** One document part, with its tags found, paired and put where the engine can process them. */
@@ -92,19 +105,25 @@ export class Story {
   readonly root: Element;
   readonly part: string;
   readonly tags = new Map<string, Tag>();
+  /** What was in the document before a blank became a marker, by the number of its tag. */
+  readonly originals = new Map<string, Element[]>();
+  readonly problems: { tag: Tag; message: string }[] = [];
   private readonly groups: Group[] = [];
   /** Where each marker was in the template. */
   private readonly order = new Map<Element, number>();
   /** Markers, or the paragraphs made for them, that were moved out of an element: that element and the marker. */
   private readonly moved = new Map<Element, { from: Element; marker: Element }>();
 
-  /** Without pair, tags are only found, not matched up, so a template with mistakes can be looked at too. */
-  constructor(root: Element, part: string, pair = true) {
+  /**
+   * fillControls: treat content controls that have a name, but no <wr:...> tag, as blanks.
+   * Without pair, tags are only found, not matched up, so a template with mistakes can be looked at too.
+   */
+  constructor(root: Element, part: string, fillControls: boolean, pair = true) {
     this.root = root;
     this.part = part;
     this.dropFallbacks();
     this.fields();
-    this.contentControls();
+    this.contentControls(fillControls);
     for (const p of allW(root, "p")) this.plainText(p);
     this.drawings();
     this.unwrap();
@@ -141,15 +160,20 @@ export class Story {
 
   private fields(): void {
     for (const simple of allW(this.root, "fldSimple")) {
-      const tags = parseTags(unescapeField(getW(simple, "instr")));
+      const code = getW(simple, "instr");
+      const tags = parseTags(unescapeField(code));
+      const blank = tags.length ? null : fieldTag(code);
+      if (blank) tags.push(blank);
       if (!tags.length) continue;
       const run = child(simple, "r");
-      before(simple, ...tags.map((t) => this.marker(t, run && child(run, "rPr"))));
+      const markers = tags.map((t) => this.marker(t, run && child(run, "rPr")));
+      before(simple, ...markers);
       remove(simple);
+      if (blank) this.originals.set(markerId(markers[0]!), [simple]);
     }
-    if (!allW(this.root, "instrText").map((t) => t.textContent).join("").includes("wr:")) return;
+    const codes = allW(this.root, "instrText").map((t) => t.textContent).join("");
+    if (!codes.includes("wr:") && !FIELD.test(codes)) return;
     for (const run of allW(this.root, "r")) if (child(run, "fldChar") || child(run, "instrText")) splitRun(run);
-    interface Field { runs: Element[]; code: string; inResult: boolean; format?: Element }
     const open: Field[] = [];
     for (const run of allW(this.root, "r")) {
       const char = child(run, "fldChar");
@@ -164,12 +188,28 @@ export class Story {
         open.pop();
         const tags = parseTags(unescapeField(top.code));
         if (tags.length) this.replaceField(top.runs, tags, top.format);
+        else this.blankField(top, open.at(-1));
       } else if (top.inResult) {
         top.format ??= child(run, "rPr");
       } else {
         top.code += allW(run, "instrText").map((t) => t.textContent).join("");
       }
     }
+  }
+
+  private blankField({ runs, code, format }: Field, around?: Field): void {
+    const tag = fieldTag(code, runs[0]);
+    if (!tag) return;
+    if (around && !around.inResult) {
+      this.problems.push({ tag, message: `'${tag.get("name")}' is inside another Word field, such as IF, so it was not filled` });
+      return;
+    }
+    const home = ancestor(runs[0]!, "p");
+    if (runs.some((r) => ancestor(r, "p") !== home)) return;
+    const marker = this.marker(tag, format ?? child(runs[0]!, "rPr"));
+    before(runs[0]!, marker);
+    runs.forEach(remove);
+    this.originals.set(markerId(marker), runs);
   }
 
   private replaceField(runs: Element[], tags: Tag[], format?: Element): void {
@@ -184,13 +224,22 @@ export class Story {
     }
   }
 
-  private contentControls(): void {
+  private contentControls(fillControls: boolean): void {
     for (const control of allW(this.root, "sdt")) {
       const props = child(control, "sdtPr");
       if (!props || !control.parentNode) continue;
       const values = children(props).filter((el) => isW(el, "tag") || isW(el, "alias")).map((el) => getW(el, "val"));
       const tags = values.map(parseTags).find((t) => t.length);
-      if (!tags) continue;
+      if (!tags) {
+        const blank = fillControls && controlTag(control);
+        if (blank) {
+          const marker = this.marker(blank);
+          before(control, marker);
+          remove(control);
+          this.originals.set(markerId(marker), [control]);
+        }
+        continue;
+      }
       const content = child(control, "sdtContent");
       const run = content && firstW(content, "r");
       const markers = tags.map((t) => this.marker(t, run && child(run, "rPr")));
@@ -208,12 +257,15 @@ export class Story {
 
   private plainText(p: Element): void {
     const texts = (): Element[] => allW(p, "t").filter((t) => ancestor(t, "p") === p);
-    if (!texts().map((t) => t.textContent).join("").includes("wr:")) return;
+    const text = texts().map((t) => t.textContent).join("");
+    if (!text.includes("wr:") && !mayHaveBlanks(text)) return;
     for (const run of allW(p, "r")) if (ancestor(run, "p") === p) splitRun(run);
     const nodes = texts();
     const whole = straighten(nodes.map((t) => t.textContent).join(""));
-    for (const m of [...whole.matchAll(TAG)].reverse()) {
-      const end = m.index + m[0].length;
+    const found = [...whole.matchAll(TAG)].map((m) => ({ index: m.index, length: m[0].length, tag: parseTags(m[0])[0]! }));
+    const others = placeholders(whole.replace(TAG, (tag) => " ".repeat(tag.length)));
+    for (const m of [...found, ...others].sort((a, b) => b.index - a.index)) {
+      const end = m.index + m.length;
       const hit: { t: Element; at: number }[] = [];
       let at = 0;
       for (const t of nodes) {
@@ -229,7 +281,7 @@ export class Story {
       const head = start.t.textContent!.slice(0, m.index - start.at);
       for (const { t } of hit) setText(t, "");
       setText(start.t, head);
-      const marker = this.marker(parseTags(m[0])[0]!, child(run, "rPr"));
+      const marker = this.marker(m.tag, child(run, "rPr"));
       after(run, marker);
       if (tail) {
         setText(child(rest, "t")!, tail);
@@ -278,7 +330,7 @@ export class Story {
       const top = open.at(-1);
       if (tag.closing) {
         if (top?.tag.name !== tag.name) {
-          throw new DocgenError(`${tag.raw} doesn't match: expected ${top ? `</wr:${top.tag.name}>` : "no closing tag"}`);
+          throw new DocgenError(`${tag.raw} doesn't match: expected ${top ? closerOf(top.tag) : "no closing tag"}`);
         }
         open.pop();
         const group: Group = { ...top, close: marker, inRows: false };
@@ -289,14 +341,14 @@ export class Story {
           groupMarkers(group).forEach(remove); // a disabled pair behaves as if the tags weren't there
         }
       } else if (SEPARATORS[tag.name]) {
-        if (top?.tag.name !== SEPARATORS[tag.name]) throw new DocgenError(`${tag.raw} is outside its <wr:${SEPARATORS[tag.name]}>`);
+        if (top?.tag.name !== SEPARATORS[tag.name]) throw new DocgenError(`${tag.raw} is outside its ${tag.name === "otherwise" ? "{{#...}}" : `<wr:${SEPARATORS[tag.name]}>`}`);
         top!.separators.push(marker);
       } else if (isPaired(tag)) {
         open.push({ tag, open: marker, separators: [] });
       }
     }
     const left = open.at(-1);
-    if (left) throw new DocgenError(`${left.tag.raw} has no </wr:${left.tag.name}>`);
+    if (left) throw new DocgenError(`${left.tag.raw} has no ${closerOf(left.tag)}`);
   }
 
   /** Move markers so that a group's tags sit side by side in one paragraph, block or table. */

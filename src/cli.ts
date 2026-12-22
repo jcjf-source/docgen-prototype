@@ -16,15 +16,14 @@ import { VERSION } from "./version.ts";
 
 const HELP = `Generate documents from Word templates
 
-docgen render TEMPLATE -o OUTPUT [options]    merge one template with data
+docgen render TEMPLATE -o OUTPUT [options]    merge one Word template or PDF form with data
   -o, --output FILE       the ending sets the format: ${FORMATS.join(", ")}
   -d, --data NAME=FILE    an .xml or .json file, with the data source name the template uses
       --sql "NAME=PROVIDER|CONNECTION STRING"
   -p, --param NAME=VALUE
       --files FOLDER      folder that import tags may read (default: the template's folder)
 
-docgen inspect TEMPLATE                       list the data sources and parameters a template needs
-
+docgen inspect TEMPLATE                       list the data sources, parameters and blanks a template has
       --tags              show every tag in full, and where it is
 
 docgen check FOLDER_OR_TEMPLATE...            say which templates will work, without data and without a network
@@ -88,13 +87,14 @@ async function inspect(args: string[]): Promise<void> {
   const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { tags: { type: "boolean" } } });
   const template = await readFile(onlyTemplate(positionals));
   if (values.tags) return console.log(fullOutline(await checkTemplate(template)) || "no tags were found");
-  const info = metrics(template);
+  const info = await metrics(template);
   console.log("data sources:", info.datasources.map((d) => `'${d}'`).join(", ") || "none named");
   console.log("parameters:  ", info.parameters.join(", ") || "none");
+  console.log("blanks:      ", info.blanks.join(", ") || "none");
 }
 
-const TEMPLATES = [".docx", ".dotx", ".docm", ".dotm"];
-const OTHER_TEMPLATES = [".doc", ".dot", ".rtf", ".xls", ".xlsx", ".xlsm", ".pptx", ".pptm", ".pdf", ".html", ".htm"];
+const TEMPLATES = [".docx", ".dotx", ".docm", ".dotm", ".pdf"];
+const OTHER_TEMPLATES = [".doc", ".dot", ".rtf", ".xls", ".xlsx", ".xlsm", ".pptx", ".pptm", ".html", ".htm"];
 
 /** The files in a folder and the folders below it. */
 async function filesIn(path: string): Promise<string[]> {
@@ -115,15 +115,15 @@ async function check(args: string[]): Promise<void> {
     const result = { file, ...(await checkTemplate(await readFile(file))) };
     checked.push(result);
     const count = result.outline.flatMap((o) => o.tags).filter(Boolean).length;
-    const verdict = result.problems.length ? "PROBLEM" : count ? "OK     " : "NO TAGS";
-    console.log(`${verdict} ${file} (${count} tags)`);
+    const verdict = result.problems.length ? "PROBLEM" : count ? "OK     " : "NOTHING";
+    console.log(`${verdict} ${file} (${count} ${extname(file).toLowerCase() === ".pdf" ? "fields" : "tags"})`);
     if (result.datasources.length) console.log(`          data sources: ${result.datasources.join(", ")}`);
     if (result.parameters.length) console.log(`          parameters: ${result.parameters.join(", ")}`);
     for (const p of result.problems) console.log(`        - ${p.message}${p.tag ? `\n          in ${p.tag}` : ""}`);
   }
   const bad = checked.filter((f) => f.problems.length).length;
   console.log(`\n${files.length} templates checked: ${files.length - bad} without problems, ${bad} with problems.`);
-  if (others.length) console.log(`Not checked, because they aren't Word .docx files: ${others.map((f) => basename(f)).join(", ")}`);
+  if (others.length) console.log(`Not checked, because they aren't Word .docx files or PDFs: ${others.map((f) => basename(f)).join(", ")}`);
   if (values.report) {
     const kinds = [...new Set(others.map((f) => extname(f).toLowerCase()))].join(", ");
     await writeFile(values.report, maskedReport(checked, VERSION) + (others.length ? `\nNot checked: ${others.length} other files (${kinds})\n` : ""));

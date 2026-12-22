@@ -3,7 +3,7 @@ import { posix } from "node:path";
 
 import { strToU8, unzipSync, zipSync } from "fflate";
 
-import { children, is, parseXml, RELS, remove, serializeXml, TYPES, type Element } from "./dom.ts";
+import { all, allW, children, is, parseXml, RELS, remove, serializeXml, TYPES, type Element } from "./dom.ts";
 import { DocgenError, errorMessage } from "./errors.ts";
 
 const MAX_UNZIPPED = 500 * 1024 * 1024;
@@ -177,6 +177,16 @@ export class Package {
       }
     }
   }
+}
+
+/** Whether a template was made for Windward. */
+export function hasWindwardTags(pkg: Package): boolean {
+  return storyParts(pkg).some((part) => {
+    const root = pkg.xml(part);
+    const text = allW(root, "t", "instrText").map((t) => t.textContent).join("");
+    const inAttribute = (el: Element): boolean => Array.from(el.attributes).some((a) => a.value.includes("<wr:"));
+    return /<wr:/.test(text) || all(root, inAttribute).length > 0;
+  });
 }
 
 /** The parts of a document that can hold tags. The body is first, so headers can use its variables. */
