@@ -1,9 +1,10 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
-/** Command line: docgen render ..., docgen inspect ... and docgen serve ... */
-import { readFile, writeFile } from "node:fs/promises";
-import { dirname, extname, resolve } from "node:path";
+/** Command line: docgen render ..., docgen inspect ..., docgen check ... and docgen serve ... */
+import { readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
+import { checkTemplate, fullOutline, maskedReport, type CheckedFile } from "./check.ts";
 import { convert, FORMATS } from "./convert.ts";
 import { makeSource, type Source } from "./datasources.ts";
 import { Engine } from "./engine.ts";
@@ -11,6 +12,7 @@ import { DocgenError, errorMessage } from "./errors.ts";
 import { folderLoader } from "./files.ts";
 import { metrics } from "./inspect.ts";
 import { makeServer } from "./server.ts";
+import { VERSION } from "./version.ts";
 
 const HELP = `Generate documents from Word templates
 
@@ -22,6 +24,11 @@ docgen render TEMPLATE -o OUTPUT [options]    merge one template with data
       --files FOLDER      folder that import tags may read (default: the template's folder)
 
 docgen inspect TEMPLATE                       list the data sources and parameters a template needs
+
+      --tags              show every tag in full, and where it is
+
+docgen check FOLDER_OR_TEMPLATE...            say which templates will work, without data and without a network
+      --report FILE       also write a report without file names, wording, field names or data
 
 docgen serve [options]                        run the web API
       --host ADDRESS      default: 127.0.0.1, this computer only
@@ -78,10 +85,50 @@ async function render(args: string[]): Promise<void> {
 }
 
 async function inspect(args: string[]): Promise<void> {
-  const { positionals } = parseArgs({ args, allowPositionals: true });
-  const info = metrics(await readFile(onlyTemplate(positionals)));
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { tags: { type: "boolean" } } });
+  const template = await readFile(onlyTemplate(positionals));
+  if (values.tags) return console.log(fullOutline(await checkTemplate(template)) || "no tags were found");
+  const info = metrics(template);
   console.log("data sources:", info.datasources.map((d) => `'${d}'`).join(", ") || "none named");
   console.log("parameters:  ", info.parameters.join(", ") || "none");
+}
+
+const TEMPLATES = [".docx", ".dotx", ".docm", ".dotm"];
+const OTHER_TEMPLATES = [".doc", ".dot", ".rtf", ".xls", ".xlsx", ".xlsm", ".pptx", ".pptm", ".pdf", ".html", ".htm"];
+
+/** The files in a folder and the folders below it. */
+async function filesIn(path: string): Promise<string[]> {
+  if (!(await stat(path)).isDirectory()) return [path];
+  const entries = await readdir(path, { withFileTypes: true, recursive: true });
+  // Names that start with ~$ are Word's own notes about open files.
+  return entries.filter((e) => e.isFile() && !e.name.startsWith("~$")).map((e) => join(e.parentPath, e.name)).sort();
+}
+
+async function check(args: string[]): Promise<void> {
+  const { values, positionals } = parseArgs({ args, allowPositionals: true, options: { report: { type: "string" } } });
+  if (!positionals.length) throw new DocgenError("give a folder or templates to check");
+  const all = (await Promise.all(positionals.map(filesIn))).flat();
+  const files = all.filter((f) => TEMPLATES.includes(extname(f).toLowerCase()));
+  const others = all.filter((f) => OTHER_TEMPLATES.includes(extname(f).toLowerCase()));
+  const checked: CheckedFile[] = [];
+  for (const file of files) {
+    const result = { file, ...(await checkTemplate(await readFile(file))) };
+    checked.push(result);
+    const count = result.outline.flatMap((o) => o.tags).filter(Boolean).length;
+    const verdict = result.problems.length ? "PROBLEM" : count ? "OK     " : "NO TAGS";
+    console.log(`${verdict} ${file} (${count} tags)`);
+    if (result.datasources.length) console.log(`          data sources: ${result.datasources.join(", ")}`);
+    if (result.parameters.length) console.log(`          parameters: ${result.parameters.join(", ")}`);
+    for (const p of result.problems) console.log(`        - ${p.message}${p.tag ? `\n          in ${p.tag}` : ""}`);
+  }
+  const bad = checked.filter((f) => f.problems.length).length;
+  console.log(`\n${files.length} templates checked: ${files.length - bad} without problems, ${bad} with problems.`);
+  if (others.length) console.log(`Not checked, because they aren't Word .docx files: ${others.map((f) => basename(f)).join(", ")}`);
+  if (values.report) {
+    const kinds = [...new Set(others.map((f) => extname(f).toLowerCase()))].join(", ");
+    await writeFile(values.report, maskedReport(checked, VERSION) + (others.length ? `\nNot checked: ${others.length} other files (${kinds})\n` : ""));
+    console.log(`Report without names and wording: ${values.report}. Please read it before you share it.`);
+  }
 }
 
 function serve(args: string[]): void {
@@ -102,7 +149,7 @@ function serve(args: string[]): void {
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(0));
 }
 
-const commands: Record<string, (args: string[]) => void | Promise<void>> = { render, inspect, serve };
+const commands: Record<string, (args: string[]) => void | Promise<void>> = { render, inspect, check, serve };
 const [name = "", ...args] = process.argv.slice(2);
 try {
   if (Object.hasOwn(commands, name) && !args.includes("--help") && !args.includes("-h")) await commands[name]!(args);

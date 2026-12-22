@@ -328,6 +328,9 @@ type Node =
   | { op: "not" | "neg" | "pct"; arg: Node }
   | { op: "or" | "and" | Operator; left: Node; right: Node };
 
+/** Functions that Formula.call handles itself. */
+const SPECIAL = new Set(["IF", "IFERROR", "DATA", "ADDTOTAL", "GETTOTAL"]);
+
 /** Parses and evaluates one expression. */
 export class Formula {
   private readonly text: string;
@@ -359,6 +362,28 @@ export class Formula {
       if (error instanceof DocgenError) throw error;
       return this.fail(errorMessage(error));
     }
+  }
+
+  /** Look for mistakes without evaluating. Returns the variables and the queries, in data("..."), that it uses. */
+  check(): { refs: string[]; queries: string[] } {
+    const found = { refs: [] as string[], queries: [] as string[] };
+    if (!this.tokens.length) return found;
+    const visit = (node: Node): void => {
+      if (node.op === "ref") found.refs.push(node.text);
+      if (node.op === "call") {
+        const [first] = node.args;
+        if (node.name === "DATA" && first?.op === "const") found.queries.push(str(first.value));
+        if (!SPECIAL.has(node.name) && !Object.hasOwn(FUNCTIONS, node.name)) throw new FormulaError(`function ${node.name} is not supported`);
+        node.args.forEach(visit);
+      }
+      if ("items" in node) node.items.forEach(visit);
+      if ("arg" in node) visit(node.arg);
+      if ("left" in node) [node.left, node.right].forEach(visit);
+    };
+    const node = this.or();
+    if (this.pos !== this.tokens.length) this.fail(`unexpected '${this.tokens[this.pos]!.text}'`);
+    visit(node);
+    return found;
   }
 
   private fail(message: string): never {

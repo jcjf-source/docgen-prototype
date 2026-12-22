@@ -88,8 +88,24 @@ test("nested tags that open or close together in a table cell, with their partne
 test("pairs that overlap in a table are reported", async () => {
   const across = template([["<wr:if select='1'>"], { rows: [[["</wr:if>", LOOP, WHO]]] }, [END]]);
   await assert.rejects(render(across, { xml: XML }), /overlap/);
-  const rows: Parts[][] = [[[LOOP], [END, "<wr:if select='1'>"]], ["", ["x", "</wr:if>"]]];
-  await assert.rejects(render(template([{ rows }]), { xml: XML }), /has its close tag in a table row/);
+});
+
+test("a row that ends one condition and begins the next one for the rows below", async () => {
+  const rows: Parts[][] = [
+    ["Phone", ["123", "<wr:if select='/a/p'>"]], ["Online", ["yes", "</wr:if>", "<wr:if select='/a/q'>"]], ["Email", ["x", "</wr:if>"]], ["Last", "z"],
+  ];
+  const made = async (xml: string): Promise<unknown> => (lines(await render(template([{ rows }]), { xml }))[0] as string[][]).map((r) => r[0]);
+  assert.deepEqual(await made("<a><p/><q/></a>"), ["Phone", "Online", "Email", "Last"]);
+  assert.deepEqual(await made("<a><q/></a>"), ["Phone", "Email", "Last"]);
+  assert.deepEqual(await made("<a><p/></a>"), ["Phone", "Online", "Last"]);
+  assert.deepEqual(await made("<a/>"), ["Phone", "Last"]);
+});
+
+test("paths below a record, and escaped quotes", async () => {
+  const xml = "<a><i s='T'><k t='x'>1</k><k t='y'>2</k></i><i s='U'/></a>";
+  const t = template([["<wr:forEach select='/a/i' var='i'>", "<wr:if select=\"${i}/k[@t='y']\">", "<wr:out select=\"${i./k[@t='y']}\"/>", "<wr:else/>", "none", "</wr:if>",
+    "<wr:if select='=${i.@s} = \\'T\\''>", " is T, ", "</wr:if>", END]]);
+  assert.deepEqual(lines(await render(t, { xml })), ["2 is T, none"]);
 });
 
 test("loop options", async () => {

@@ -15,12 +15,10 @@ import { flatten, Formula, truthy } from "./formula.ts";
 import { htmlRuns, isUrl, putProperty } from "./html.ts";
 import { copyPartRels, importBlocks } from "./merge.ts";
 import { Package, storyParts } from "./package.ts";
-import { CONTROL, DRAWING_TAG, groupMarkers, isMarker, markerId, markersIn, OUTPUT, Story, type Group, type Tag } from "./tags.ts";
+import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, Story, SYNTHETIC, tagRow, type Group, type Tag } from "./tags.ts";
 
 const EMU_PER_TWIP = 635;
 const EMU_PER_PIXEL = 9525;
-/** On a table row: the row only carries a close tag and is never output. */
-const SYNTHETIC = "docgen-synthetic";
 const IMAGE_TYPES: Record<string, string> = {
   png: "image/png", jpg: "image/jpeg", gif: "image/gif", bmp: "image/bmp", tiff: "image/tiff",
 };
@@ -64,7 +62,8 @@ interface Cell {
   falseIf: boolean;
 }
 
-type Mode = "value" | "condition" | "query";
+type SelectKind = "equation" | "variable" | "query" | "text" | "nothing";
+export type Mode = "value" | "condition" | "query";
 type Stop = { group: Group } | { blocks: Element[] };
 
 export class Engine {
@@ -75,8 +74,8 @@ export class Engine {
   private readonly issues: Issue[] = [];
   private readonly imports: ImportInfo[] = [];
   private readonly totals = new Map<string, number>();
-  private pkg!: Package;
-  private story!: Story;
+  protected pkg!: Package;
+  protected story!: Story;
   private cells: Cell[] = [];
   private depth = 0;
 
@@ -152,7 +151,8 @@ export class Engine {
       items = i >= 0 && i < items.length ? [items[i]] : [];
     }
     if (m[1]) return [items.length > 0];
-    const path = m[4];
+    // Both ${order.item} and ${order./item} are written; the path starts at the record.
+    const path = m[4]?.replace(/^\/(?!\/)/, "").replace(/^\/\//, ".//");
     if (path === undefined) return items;
     const out: Item[] = [];
     for (const item of items) {
@@ -163,7 +163,7 @@ export class Engine {
     return out;
   };
 
-  private formula(text: string, source: Source | null): Promise<unknown> {
+  protected formula(text: string, source: Source | null): Promise<unknown> {
     return new Formula(text, {
       resolve: async (ref) => (await this.resolve(ref)).map(scalar),
       data: async (select) => (await (source ?? this.source("")).query(select, this.resolve)).map(scalar),
@@ -177,28 +177,35 @@ export class Engine {
    * Evaluate a select and return its raw values. '!' forces a query, '=' an equation and a single quote literal text.
    * Without one of those, the kind of select is worked out from its text, like Windward's designer does.
    */
-  private async evaluate(text: string, tag: Tag, mode: Mode = "value"): Promise<Item[]> {
-    let select = text.trim();
+  protected async evaluate(text: string, tag: Tag, mode: Mode = "value"): Promise<Item[]> {
     const source = this.tagSource(tag);
-    if (select.startsWith("=")) return listed(await this.formula(select.slice(1), source));
-    if (select.startsWith("'")) return [await replaceRefs(select.slice(1), this.refText)];
-    const forced = select.startsWith("!");
-    if (forced) select = select.slice(1).trim();
-    if (!select) return [];
-    const whole = /^\$\{([^{}]*)\}$/.exec(select);
-    if (whole) return this.resolve(whole[1]!);
-    const below = /^\$\{([^{}/.]*)\}\s*[./]([^]+)$/.exec(select);
-    if (below && this.isNode(below[1]!) && (mode !== "condition" || !/[=<>]/.test(below[2]!))) {
-      return this.resolve(`${below[1]}.${below[2]}`);
-    }
-    if (forced || mode === "query" || looksLikeQuery(select, source)) {
-      return (source ?? this.source(tag.get("datasource"))).query(select, this.resolve);
-    }
-    if (mode === "condition" || /^[\d.]+$/.test(select)) return listed(await this.formula(select, source));
-    return [await replaceRefs(select, this.refText)];
+    const { kind, body } = this.classify(text, source, mode);
+    if (kind === "equation") return listed(await this.formula(body, source));
+    if (kind === "variable") return this.resolve(body);
+    if (kind === "query") return (source ?? this.source(tag.get("datasource"))).query(body, this.resolve);
+    return kind === "nothing" ? [] : [await replaceRefs(body, this.refText)];
   }
 
-  private isNode(name: string): boolean {
+  protected classify(text: string, source: Source | null, mode: Mode): { kind: SelectKind; body: string } {
+    let select = text.trim();
+    if (select.startsWith("=")) return { kind: "equation", body: select.slice(1) };
+    if (select.startsWith("'")) return { kind: "text", body: select.slice(1) };
+    const forced = select.startsWith("!");
+    if (forced) select = select.slice(1).trim();
+    if (!select) return { kind: "nothing", body: "" };
+    const whole = /^\$\{([^{}]*)\}$/.exec(select);
+    if (whole) return { kind: "variable", body: whole[1]! };
+    // A path below a record, such as ${order}/item[@code='a']. In a condition, what follows the path decides.
+    const below = /^\$\{([^{}/.]*)\}\s*[./]([^]+)$/.exec(select);
+    const outside = below?.[2]!.replace(/\[[^\]]*\]/g, "");
+    if (below && this.isNode(below[1]!) && (mode !== "condition" || !/[=<>]/.test(outside!))) {
+      return { kind: "variable", body: `${below[1]}.${below[2]}` };
+    }
+    if (forced || mode === "query" || looksLikeQuery(select, source)) return { kind: "query", body: select };
+    return { kind: mode === "condition" || /^[\d.]+$/.test(select) ? "equation" : "text", body: select };
+  }
+
+  protected isNode(name: string): boolean {
     const variable = this.variables.get(name);
     return Boolean(variable?.source && variable.items.length && typeof variable.items[0] === "object");
   }
@@ -231,7 +238,7 @@ export class Engine {
   // ---- groups: forEach, if, switch, link -----------------------------------------------------------
 
   /** Yields the number of the segment to output, once for each output, with variables set. */
-  private async *choices(group: Group): AsyncGenerator<number> {
+  protected async *choices(group: Group): AsyncGenerator<number> {
     const { tag, separators } = group;
     if (tag.name === "foreach") {
       yield* this.loop(tag);
@@ -434,7 +441,7 @@ export class Engine {
 
   // ---- single tags -------------------------------------------------------------------------------------------
 
-  private async runSingle(tag: Tag, marker: Element, p: Element, blocksAllowed: boolean): Promise<Element[] | { blocks: Element[] }> {
+  protected async runSingle(tag: Tag, marker: Element, p: Element, blocksAllowed: boolean): Promise<Element[] | { blocks: Element[] }> {
     const format = child(marker, "rPr") ?? null;
     const at: Place = { near: p, format, blocksAllowed };
     switch (tag.name) {
@@ -602,7 +609,7 @@ export class Engine {
   }
 
   /** A tag in the alt text of a chart or picture. */
-  private async runDrawing(tag: Tag, frame: Element): Promise<void> {
+  protected async runDrawing(tag: Tag, frame: Element): Promise<void> {
     if (tag.name === "chart") return this.chart(tag, frame);
     if (tag.name !== "out" && tag.name !== "import") throw new DocgenError(`<wr:${tag.name}> can't be used on a drawing`);
     const value = await this.value(tag.select, tag);
@@ -684,6 +691,7 @@ export class Engine {
       });
       const group = start && this.story.tag(start).group;
       if (!group) {
+        if (row.hasAttribute(SYNTHETIC)) continue;
         if (!isW(row, "tr") || (await this.runCells(row))) out.push(row);
         continue;
       }
@@ -806,17 +814,7 @@ export class Engine {
       const { closing, group } = this.story.tag(m);
       return closing && group?.inRows && !markers.some((o) => markerId(o) === markerId(group.open));
     });
-    if (!moved.length) return;
-    const p = makeW(row, "p");
-    const cell = makeW(row, "tc");
-    const holder = mark(makeW(row, "tr"), SYNTHETIC);
-    append(cell, p);
-    append(holder, cell);
-    for (const m of moved) {
-      mark(ancestor(m, "p")!, CONTROL);
-      append(p, m);
-    }
-    segment.push(holder);
+    if (moved.length) segment.push(tagRow(moved));
   }
 
   /** Process the cells of a row. Returns false when a false 'if' left the row empty. */
@@ -839,7 +837,7 @@ export class Engine {
 }
 
 /** Where a tag stands: an element of the same document, the format of its text, and whether blocks may go there. */
-interface Place {
+export interface Place {
   near: Element;
   format: Element | null;
   blocksAllowed: boolean;
@@ -892,14 +890,6 @@ function resolution(data: Uint8Array, type: string): number {
     dpi = view.getUint16(14) * (data[13] === 2 ? 2.54 : data[13] === 1 ? 1 : 0);
   }
   return dpi >= 20 && dpi <= 2400 ? dpi : 914_400 / EMU_PER_PIXEL;
-}
-
-const CONTENT = new Set(["drawing", "pict", "object", "sym", "br", "tab", "fldChar", "footnoteReference", "endnoteReference", "ptab", "cr"]);
-
-/** Whether something would be visible: text, a picture, a break and so on. */
-function hasContent(el: Element): boolean {
-  return all(el).some((e) => e.namespaceURI === W &&
-    ((e.localName === "t" && Boolean(e.textContent)) || (CONTENT.has(e.localName!) && !isW(parent(e), "tabs"))));
 }
 
 /** Remove the paragraphs that held only control tags, and leave the part valid. */
