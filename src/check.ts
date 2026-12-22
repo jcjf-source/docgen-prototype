@@ -188,6 +188,8 @@ function placeOf(p: Element): string[] {
 const SETTINGS = new Set(["type", "enabled", "order", "break", "deleterow", "notempty", "defaultcase", "begin", "end", "step", "width", "height", "image-size"]);
 const SETTING = new RegExp("^(\\d{1,6}|true|false|on|off|engine-only|autotag-only|row|column|page|none|always|number|date|both|text|string|bitmap|" +
   "template|base64_template|hex_template|pdf|svg|txt|html|docx|rtf|specified|specified-width|specified-height|bitmap-size|)$", "i");
+/** Names of attributes that Windward has. */
+const KNOWN = /^(select|test|value|condition|url|display|format|pattern|var|varstatus|datasource|nickname|description|default|error-handling|name|graph\d+[a-z\d-]*)$/;
 const EXPRESSIONS = /^(select|test|value|condition|url|display|graph[\w-]*select)$/;
 /** Words that number and date formats are made of. Any other word there is shown on the page, so it is left out. */
 const FORMAT_WORD = /^(category|format|type|decimals|negformat|currency|number|percentage|percent|date|time|custom|general|text|d+|m+|y+|h+|s+|am|pm|a|p|red|blue|green|black)$/i;
@@ -220,7 +222,7 @@ export class Mask {
         : key === "format" || key === "pattern" ? value.replace(/"[^"]*"/g, '"x"').replace(/\p{L}+/gu, (w) => (FORMAT_WORD.test(w) ? w : "x")).replace(/[^\s\w#,.:;%$()/\\"~[\]*-]/g, "?")
           : ["var", "varstatus", "datasource"].includes(key) ? value && this.name(value)
             : EXPRESSIONS.test(key) ? this.select(value) : "x";
-      return ` ${/^[a-z0-9:-]+$/.test(key) ? key : "x"}="${shown}"`;
+      return ` ${KNOWN.test(key) || SETTINGS.has(key) ? key : "x"}="${shown}"`;
     });
     return `<${tag.closing ? "/" : ""}wr:${tag.name}${attrs.join("")}>`;
   }
