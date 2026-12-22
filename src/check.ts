@@ -8,13 +8,15 @@ import { Engine, type Mode } from "./engine.ts";
 import { DocgenError, errorMessage } from "./errors.ts";
 import { Formula } from "./formula.ts";
 import { hasWindwardTags, Package, storyParts } from "./package.ts";
-import { isPdf, NO_FIELDS, pdfFieldNames } from "./pdf.ts";
+import { isPdf, pdfFieldNames } from "./pdf.ts";
 import { DRAWING_TAG, hasContent, isMarker, markerId, parseTags, Story, Tag, type Group } from "./tags.ts";
 
 export interface Problem {
   message: string;
   /** The tag as it was written, or nothing when the problem is not about one tag. */
   tag: string;
+  /** For tags that don't match up: the tags around them, and where they are. */
+  layout?: Outline[];
 }
 
 export interface Outline {
@@ -46,7 +48,7 @@ export async function checkTemplate(data: Uint8Array): Promise<Checked> {
   try {
     probe.problems.push(...(await probe.render(data)).issues.filter((i) => i.message !== "the chart has no data"));
   } catch (error) {
-    probe.problems.push({ message: describe(error), tag: "" });
+    probe.problems.push({ message: describe(error), tag: "", layout: around(outline, describe(error)) });
   }
   // The engine meets a tag again for every branch around it.
   const seen = new Map(probe.problems.map((p) => [p.message + "\n" + p.tag, p]));
@@ -59,9 +61,31 @@ export async function checkTemplate(data: Uint8Array): Promise<Checked> {
   };
 }
 
+/** The part of the outline from the first to the last tag that a message is about, with everything inside those. */
+function around(outline: Outline[], message: string): Outline[] {
+  const named = new Set(parseTags(message).filter((t) => !t.closing).map((t) => t.raw));
+  let shortest: Outline[] = [];
+  const open: { raw: string; from: number }[] = [];
+  const spans: { raw: string; from: number; to: number }[] = [];
+  outline.forEach(({ tags }, line) => tags.forEach((tag) => {
+    if (!tag || !["if", "foreach", "switch", "link"].includes(tag.name)) return;
+    if (!tag.closing) return void open.push({ raw: tag.raw, from: line });
+    const at = open.findLastIndex((o) => o.raw.toLowerCase().startsWith(`<wr:${tag.name}`));
+    if (at >= 0) spans.push(...open.splice(at, 1).map((o) => ({ ...o, to: line })));
+  }));
+  spans.push(...open.map((o) => ({ ...o, to: o.from + 6 })));
+  for (const { raw, from, to } of spans) {
+    // The same tag can be in many places, and only some of them are wrong. The ones with other tags half inside are.
+    const crossed = spans.some((s) => (s.from < from && s.to >= from && s.to < to) || (s.from > from && s.from <= to && s.to > to) || s.to === s.from + 6);
+    if (!named.has(raw) || (!crossed && shortest.length)) continue;
+    const part = outline.slice(Math.max(from - 1, 0), Math.max(to, ...spans.filter((s) => s.from >= from && s.from <= to).map((s) => s.to)) + 2);
+    if (!shortest.length || part.length < shortest.length) shortest = part;
+  }
+  return shortest.slice(0, 25);
+}
+
 async function checkPdf(data: Uint8Array): Promise<Checked> {
   const names = await pdfFieldNames(data);
-  if (!names.length) throw new DocgenError(NO_FIELDS);
   const outline = names.map((name) => ({ place: "form", tags: [new Tag("blank", new Map([["name", name]]), false, name)] }));
   return { problems: [], outline, datasources: [], parameters: [] };
 }
@@ -110,7 +134,7 @@ class Probe extends Engine {
     const type = tag.get("type").toUpperCase();
     if (tag.name === "out" && ["PDF", "SVG"].includes(type)) report(`out tags of type ${type} are not supported`);
     if (tag.name === "import" && type === "PDF") report("importing a PDF is not supported");
-    if (tag.name === "foreach" && !["", "page"].includes(tag.get("break").toLowerCase())) report("this kind of break is made as a page break");
+    if (tag.name === "foreach" && !["", "page", "odd", "even"].includes(tag.get("break").toLowerCase())) report("this kind of break is not supported");
   }
 
   protected override async evaluate(text: string, tag: Tag, mode: Mode = "value"): Promise<Item[]> {
@@ -140,6 +164,7 @@ class Probe extends Engine {
   protected override async *choices(group: Group): AsyncGenerator<number> {
     const { tag, separators } = group;
     this.checkTag(tag);
+    if (group.inRows && tag.get("break")) this.problems.push({ message: "a page break between the rows of a table is left out", tag: tag.raw });
     if (tag.name === "switch") {
       for (const marker of separators) {
         const option = this.story.tag(marker);
@@ -253,7 +278,7 @@ export class Mask {
     // Tags first, because they contain quotes themselves. Then everything between the first quote and the last goes.
     let out = text;
     for (const tag of parseTags(text)) out = out.replace(tag.raw, () => `\u0000${tags.push(this.tag(tag)) - 1}\u0000`);
-    return out.replace(/ in equation: [^]*$/, " in an equation").replace(/\$\{[^}]*\}/g, "${...}").replace(/['"][^]*['"]/, "'...'").replace(/\u0000(\d+)\u0000/g, (_, i: string) => tags[Number(i)]!);
+    return out.replace(/ in equation: [^]*$/, " in an equation").replace(/\$\{[^}]*\}/g, "${...}").replace(/(?<!\p{L})['"][^]*['"]/u, "'...'").replace(/\u0000(\d+)\u0000/g, (_, i: string) => tags[Number(i)]!);
   }
 }
 
@@ -295,6 +320,7 @@ export function maskedReport(files: CheckedFile[], version: string): string {
     for (const p of f.problems) {
       const tag = p.tag && parseTags(p.tag)[0];
       out.push(`  - ${mask.message(p.message)}${tag ? `\n    in ${mask.tag(tag)}` : ""}`);
+      if (p.layout?.length) out.push(...outlineText(p.layout, (t) => mask.tag(t)).split("\n").map((line) => `      ${line}`));
     }
   }
   out.push("", "Kinds of tags, with how often they occur:");
@@ -303,4 +329,19 @@ export function maskedReport(files: CheckedFile[], version: string): string {
     if (f.problems.length && f.outline.length) out.push("", `Layout of template ${i + 1}:`, outlineText(f.outline, (tag) => mask.tag(tag)));
   }
   return out.join("\n") + "\n";
+}
+
+/** Each different problem once, with the number of templates that have it. The most common come first. */
+export function maskedSummary(files: Checked[]): string {
+  const found = new Map<string, { count: number; layout: string }>();
+  for (const f of files) {
+    const inThis = new Map(f.problems.map((p) => {
+      const mask = new Mask();
+      const tag = p.tag && parseTags(p.tag)[0];
+      const text = `${mask.message(p.message)}${tag ? `\n      in ${mask.tag(tag)}` : ""}`;
+      return [text, p.layout?.length ? outlineText(p.layout, (t) => mask.tag(t)).split("\n").map((l) => `\n      ${l}`).join("") : ""];
+    }));
+    for (const [text, layout] of inThis) found.set(text, { count: (found.get(text)?.count ?? 0) + 1, layout: found.get(text)?.layout || layout });
+  }
+  return [...found].sort((a, b) => b[1].count - a[1].count).map(([text, { count, layout }]) => `${String(count).padStart(4)}  ${text}${layout}`).join("\n");
 }

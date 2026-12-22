@@ -4,8 +4,7 @@ import { imageSize } from "image-size";
 import { blankText, fillControl, fillFormField } from "./blanks.ts";
 import { fillChart, type Series } from "./charts.ts";
 import {
-  isJsonContainer, JsonPath, refsIn, replaceRefs, scalar, type Item, type Source, type SourceKind,
-} from "./datasources.ts";
+  isJsonContainer, JsonPath, refsIn, replaceRefs, scalar, type Item, type Source, type SourceKind, isXPath } from "./datasources.ts";
 import {
   A, after, all, allW, ancestor, append, before, C, child, children, cleanText, copy, is, isElement, isW, makeW,
   next, parent, parseXml, PIC, prepend, previous, R, remove, setText, setW, W, W14, WP, type Element,
@@ -18,7 +17,7 @@ import { copyPartRels, importBlocks } from "./merge.ts";
 import { findByName, isContainer, isYes, records, type Scope } from "./names.ts";
 import { hasWindwardTags, Package, storyParts } from "./package.ts";
 import { fillPdf, isPdf } from "./pdf.ts";
-import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, Story, SYNTHETIC, tagRow, type Group, type Tag } from "./tags.ts";
+import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, PART, Story, SYNTHETIC, tagRow, type Group, type Tag } from "./tags.ts";
 
 const EMU_PER_TWIP = 635;
 const EMU_PER_PIXEL = 9525;
@@ -86,6 +85,7 @@ export class Engine {
   /** In a Windward template, other content controls are for the reader to fill in, so they are left alone. */
   private windward = false;
   private depth = 0;
+  private canBreak = false;
 
   constructor(options: EngineOptions = {}) {
     this.sources = new Map(Object.entries(options.sources ?? {}));
@@ -139,6 +139,7 @@ export class Engine {
     const tops = isMain ? [child(root, "body")!] : isW(root, "footnotes") || isW(root, "endnotes") ? children(root) : [root];
     for (const top of tops) await this.runContainer(top);
     finish(root);
+    if (isMain) addSections(tops[0]!);
   }
 
   // ---- values -----------------------------------------------------------------------------------
@@ -200,6 +201,8 @@ export class Engine {
   protected async evaluate(text: string, tag: Tag, mode: Mode = "value"): Promise<Item[]> {
     const source = this.tagSource(tag);
     const { kind, body } = this.classify(text, source, mode);
+    const own = kind === "query" && /^\(*\$\{/.test(body) ? this.sourceOf(body.replace(/^\(+/, ""), tag) : null;
+    if (own) return own.query(body, this.resolve);
     if (kind === "equation") return listed(await this.formula(body, source));
     if (kind === "variable") return this.resolve(body);
     if (kind === "query") return (source ?? this.source(tag.get("datasource"))).query(body, this.resolve);
@@ -222,6 +225,10 @@ export class Engine {
       return { kind: "variable", body: `${below[1]}.${below[2]}` };
     }
     if (forced || mode === "query" || looksLikeQuery(select, source)) return { kind: "query", body: select };
+    const mayBeXPath = !source || source.kind === "xml";
+    // A record or value with a test, such as ${order.total}[. > 5].
+    if (mayBeXPath && /^\$\{[^{}]*\}\s*\[[^]*[=<>(][^]*\]/.test(select) && isXPath(select)) return { kind: "query", body: select };
+    if (mode === "condition" && mayBeXPath && !isEquation(select) && isXPath(select)) return { kind: "query", body: select };
     return { kind: mode === "condition" || /^[\d.]+$/.test(select) ? "equation" : "text", body: select };
   }
 
@@ -248,7 +255,8 @@ export class Engine {
       // The node is there but empty: true, unless the tag says notEmpty.
       return (isElement(found) && children(found).length > 0) || tag.get("notempty").toLowerCase() !== "true";
     }
-    return select.trim().startsWith("!") || truthy(value); // a query asks only whether something was found
+    // A query, or a path that ends in a test such as /order/paid[. = 'false'], asks only whether something was found.
+    return select.trim().startsWith("!") || (this.sourceOf(select, tag)?.kind === "xml" && endsInTest(select)) || truthy(value);
   }
 
   // ---- blanks that have only a name -----------------------------------------------------------------
@@ -386,10 +394,13 @@ export class Engine {
   // ---- blocks ------------------------------------------------------------------------------------------
 
   private async runContainer(container: Element): Promise<void> {
+    const outer = this.canBreak;
+    this.canBreak = isW(container, "body") && this.depth === 1; // Word has sections only there
     const blocks = children(container).filter((c) => !isW(c, "tcPr") && !isW(c, "sectPr"));
     blocks.forEach(remove);
     const section = child(container, "sectPr") ?? null;
     for (const block of await this.runBlocks(blocks)) container.insertBefore(block, section);
+    this.canBreak = outer;
   }
 
   /**
@@ -423,8 +434,16 @@ export class Engine {
         let count = 0;
         for await (const choice of this.choices(group)) {
           const piece = await this.runBlocks(segments[choice]!.map(clone));
-          if (count++ && group.tag.get("break")) this.pageBreak(piece[0]!, group.tag);
-          current = join(current, piece[0]!);
+          const type = breakOf(group.tag);
+          if (type && this.canBreak) {
+            current.setAttribute(SECTION, type);
+            out.push(current);
+            current = piece[0]!;
+          } else {
+            if (type && count) prependRun(piece[0]!, this.pageBreak(piece[0]!, group.tag));
+            current = join(current, piece[0]!);
+          }
+          count += 1;
           if (piece.length > 1) {
             out.push(current, ...piece.slice(1, -1));
             current = piece.at(-1)!;
@@ -436,13 +455,12 @@ export class Engine {
     return out;
   }
 
-  private pageBreak(p: Element, tag: Tag): void {
-    if (tag.get("break") !== "page") this.issue("Verify", `break='${tag.get("break")}' was output as a page break`, tag);
+  /** For a loop in a place that can't have sections, such as a header, or inside one paragraph. */
+  private pageBreak(p: Element, tag: Tag): Element {
+    if (breakOf(tag) !== "nextPage") this.issue("Verify", `break='${tag.get("break")}' was output as a page break`, tag);
     const run = makeW(p, "r");
     append(run, makeW(p, "br", { type: "page" }));
-    const format = child(p, "pPr");
-    if (format) after(format, run);
-    else prepend(p, run);
+    return run;
   }
 
   // ---- paragraphs -----------------------------------------------------------------------------------------
@@ -496,6 +514,7 @@ export class Engine {
       const made: Element[] = [];
       let chosen = false;
       for await (const choice of this.choices(group)) {
+        if (chosen && breakOf(tag)) made.push(this.pageBreak(p, tag));
         chosen = true;
         made.push(...(await this.runNodes(segments[choice]!.map(clone), p)).done);
       }
@@ -788,16 +807,20 @@ export class Engine {
     const out: Element[] = [];
     for (let row = pending.shift(); row; row = pending.shift()) {
       const current = row;
-      const start = markersIn(row).find((m) => {
+      const starts = markersIn(row).filter((m) => {
         const { group } = this.story.tag(m);
         return group?.inRows && markerId(group.open) === markerId(m) && ancestor(m, "tr") === current;
       });
+      const here = new Set(markersIn(row).map(markerId));
+      // Tags that go on in other rows come first; those that begin and end in this row are then done in each copy of it.
+      const start = starts.find((m) => !here.has(markerId(this.story.tag(m).group!.close))) ?? starts[0];
       const group = start && this.story.tag(start).group;
       if (!group) {
         if (row.hasAttribute(SYNTHETIC)) continue;
         if (!isW(row, "tr") || (await this.runCells(row))) out.push(row);
         continue;
       }
+      if (breakOf(group.tag)) this.issue("Verify", "a page break between the rows of a table was left out", group.tag);
       const region = [row];
       while (!markersIn(region.at(-1)!).some((m) => markerId(m) === markerId(group.close))) {
         const following = pending.shift();
@@ -829,10 +852,11 @@ export class Engine {
       dropMarkers(piece, group);
       out.push(...(await this.runRows([piece])));
     }
-    if (!chosen && tag.name !== "foreach" && tag.get("deleterow").toLowerCase() === "false") {
+    const isPart = Boolean(tag.get(PART));
+    if (!chosen && tag.name !== "foreach" && (isPart || tag.get("deleterow").toLowerCase() === "false")) {
       keepSegment(row, group, -1);
       dropMarkers(row, group);
-      out.push(...(await this.runRows([row])));
+      out.push(...(await this.runRows([row])).filter((r) => !isPart || hasContent(r) || tag.get("deleterow").toLowerCase() === "false"));
     }
     return out;
   }
@@ -995,6 +1019,91 @@ function resolution(data: Uint8Array, type: string): number {
   return dpi >= 20 && dpi <= 2400 ? dpi : 914_400 / EMU_PER_PIXEL;
 }
 
+const BREAKS: Record<string, string> = { page: "nextPage", odd: "oddPage", even: "evenPage" };
+/** The kind of section that a loop starts for each record, or nothing. */
+const breakOf = (tag: Tag): string | undefined => (tag.name === "foreach" ? BREAKS[tag.get("break").toLowerCase()] : undefined);
+
+/** On a paragraph: the section ends here, and this is how the next one starts. */
+const SECTION = "docgen-section";
+
+function prependRun(p: Element, run: Element): void {
+  const format = child(p, "pPr");
+  if (format) after(format, run);
+  else prepend(p, run);
+}
+
+/**
+ * Make the section breaks that loops asked for. In Word the last paragraph of a section holds its settings, and those say
+ * how that section starts. So a section that is split gets copies of its settings, and only the first keeps its old start.
+ */
+function addSections(body: Element): void {
+  let waiting: { p: Element; start: string }[] = [];
+  let hasBefore = false;
+  for (const block of children(body)) {
+    const start = block.getAttribute(SECTION);
+    if (start) {
+      block.removeAttribute(SECTION);
+      let p = block;
+      if (!hasContent(block)) {
+        const above = previous(block);
+        const isFree = isW(above, "p") && !waiting.some((w) => w.p === above) && !sectionOf(above!);
+        if (isFree) p = above!;
+        if (isFree || !hasBefore) remove(block); // an empty last line could become an empty page
+      }
+      if (hasBefore || hasContent(block)) waiting.push({ p, start });
+      hasBefore = false;
+      continue;
+    }
+    hasBefore ||= isW(block, "tbl") || hasContent(block);
+    const settings = isW(block, "sectPr") ? block : sectionOf(block);
+    if (!settings || !waiting.length) {
+      if (settings) hasBefore = false;
+      continue;
+    }
+    const template = copy(settings);
+    waiting.forEach(({ p }, i) => putSection(p, startingWith(copy(template), i ? waiting[i - 1]!.start : null)));
+    startingWith(settings, waiting.at(-1)!.start);
+    waiting = [];
+    hasBefore = false;
+  }
+}
+
+const sectionOf = (p: Element): Element | null => {
+  const format = isW(p, "p") ? child(p, "pPr") : null;
+  return (format && child(format, "sectPr")) ?? null;
+};
+
+function putSection(p: Element, settings: Element): void {
+  let format = child(p, "pPr");
+  if (!format) {
+    format = makeW(p, "pPr");
+    prepend(p, format);
+  }
+  format.insertBefore(settings, child(format, "pPrChange") ?? null);
+}
+
+/** Set how a section starts; null leaves it as it was. Page numbers go on from the section before. */
+function startingWith(settings: Element, start: string | null): Element {
+  if (!start) return settings;
+  for (const old of children(settings).filter((c) => isW(c, "type"))) remove(old);
+  const later = children(settings).find((c) => !["headerReference", "footerReference", "footnotePr", "endnotePr"].includes(c.localName!));
+  settings.insertBefore(makeW(settings, "type", { val: start }), later ?? null);
+  child(settings, "pgNumType")?.removeAttributeNS(W, "start");
+  return settings;
+}
+
+function isEquation(text: string): boolean {
+  try {
+    new Formula(text).check();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a path ends in a test, such as [. = 'x'], and not in a position, such as [1]. */
+const endsInTest = (select: string): boolean => /\]$/.test(select.trim()) && !/\[\s*(\d+|last\(\)|\$\{[^{}]*\})\s*\]$/.test(select.trim());
+
 /** Remove the paragraphs that held only control tags, and leave the part valid. */
 function finish(root: Element): void {
   for (const p of allW(root, "p")) {
@@ -1008,6 +1117,7 @@ function finish(root: Element): void {
 }
 
 function removable(p: Element): boolean {
+  if (p.hasAttribute(SECTION)) return false;
   const format = child(p, "pPr");
   if (format && child(format, "sectPr")) return false;
   const [above, below, home] = [previous(p), next(p), parent(p)!];

@@ -33,7 +33,8 @@ docgen inspect --tags template.docx                # every tag in full, and wher
 ```
 
 What it prints on the screen quotes your tags. The file from `--report` is meant for asking for help: it leaves out file
-names, wording and data, and replaces field names by `n1`, `n2` and so on. Read it before you share it.
+names, wording and data, and replaces field names by `n1`, `n2` and so on. Read it before you share it. The list of
+problems in short, at the end of what is printed, leaves out the same things.
 
 `-d NAME=file` gives the data source name that the template's tags use. While working on the code,
 `npm run docgen -- render ...` runs it from `src` without a build.
@@ -96,7 +97,7 @@ Blanks are filled with the data or parameter that has the same name:
 - SQL data has to come from a dataset, because a name alone doesn't say what to select.
 - Merge fields inside another field, such as `IF`, are reported and not filled. So are letters outside the Western
   European set in PDF fields, which show as `?`.
-- A flat PDF, without form fields, can't be filled.
+- A flat PDF, without form fields, is copied as it is.
 
 ## What is supported
 
@@ -127,7 +128,14 @@ templates, or are a best guess. Check them first if output differs:
 - `out` on several values prints the first one.
 - An invalid select, or an undefined variable, stops generation. A value that doesn't fit its `type` is printed
   unchanged and reported (in `Errors`, when `TrackErrors` is on).
-- `forEach break='...'` always makes a page break, not a section break.
+- `forEach break='page'`, `'odd'` and `'even'` start a new section for every record. The first record gets one too, unless
+  nothing comes before it. Inside one paragraph or a header it is a plain page break, and between table rows it is left out;
+  both are reported.
+- A condition that isn't an equation but is a valid XPath, such as `${order.total}[. != 0]` or
+  `string-length(/a/b) = 1 and /a/c`, is read as XPath. A path that ends in a test is true when it finds something, whatever
+  the value, so `${order.paid}[. = 'false']` is true for an order that isn't paid.
+- When an `if` and another tag each cover a part of the same table row and go on in other rows, the row goes with the other
+  tag and the `if` decides only about its own part.
 - Dates and numbers are formatted as US English.
 - Charts keep the template's styling, but "Edit data" in Word has no workbook behind it.
 - PDF layout is LibreOffice's, so line and page breaks can differ from Word's and Windward's.

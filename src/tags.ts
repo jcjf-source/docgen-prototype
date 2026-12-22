@@ -26,6 +26,8 @@ export const CONTROL = "docgen-control";
 export const OUTPUT = "docgen-output";
 /** On a table row: the row only carries tags and is never output. */
 export const SYNTHETIC = "docgen-synthetic";
+/** On a tag: it was split off from an 'if' that covers other rows too, and is about a part of its row only. */
+export const PART = "docgen-part";
 
 const TAG = /<(\/?)wr:(\w+)((?:\s+[\w:.-]+\s*=\s*(?:'(?:\\'|[^'])*'|"(?:\\"|[^"])*"))*)\s*(\/?)>/g;
 const ATTR = /([\w:.-]+)\s*=\s*(?:'((?:\\'|[^'])*)'|"((?:\\"|[^"])*)")/g;
@@ -132,6 +134,7 @@ export class Story {
     this.pair();
     for (const group of this.groups) this.place(group);
     this.checkNesting();
+    for (const split of this.groups.flatMap((group) => this.sharedRows(group))) split();
     for (const row of allW(this.root, "tr")) this.spill(row);
   }
 
@@ -326,11 +329,12 @@ export class Story {
   private pair(): void {
     const open: { tag: Tag; open: Element; separators: Element[] }[] = [];
     for (const marker of markersIn(this.root)) {
-      const tag = this.tag(marker);
       const top = open.at(-1);
+      if (top && this.tag(marker).closing) this.sortClosers(marker, top.tag.name);
+      const tag = this.tag(marker);
       if (tag.closing) {
         if (top?.tag.name !== tag.name) {
-          throw new DocgenError(`${tag.raw} doesn't match: expected ${top ? closerOf(top.tag) : "no closing tag"}`);
+          throw new DocgenError(`${tag.raw} doesn't match: expected ${top ? `${closerOf(top.tag)} for ${top.tag.raw}` : "no closing tag"}`);
         }
         open.pop();
         const group: Group = { ...top, close: marker, inRows: false };
@@ -349,6 +353,20 @@ export class Story {
     }
     const left = open.at(-1);
     if (left) throw new DocgenError(`${left.tag.raw} has no ${closerOf(left.tag)}`);
+  }
+
+  /** In '[:if][:forEach]' with nothing between them, the order of the two makes no difference, so either is accepted. */
+  private sortClosers(marker: Element, expected: string): void {
+    if (this.tag(marker).name === expected) return;
+    const things = all(this.root, (el) => isMarker(el) || (isW(el, "r") && hasContent(el)));
+    for (const other of things.slice(things.indexOf(marker) + 1)) {
+      if (!isMarker(other) || !this.tag(other).closing) return;
+      if (this.tag(other).name !== expected) continue;
+      const [a, b] = [markerId(marker), markerId(other)];
+      marker.setAttribute("id", b);
+      other.setAttribute("id", a);
+      return;
+    }
   }
 
   /** Move markers so that a group's tags sit side by side in one paragraph, block or table. */
@@ -401,6 +419,60 @@ export class Story {
   }
 
   /**
+   * In a row such as 'text [:if] | [forEach] text', where the 'if' began and the 'forEach' ends in other rows, each would
+   * claim the row. An 'if' can be asked twice, so it becomes two: one for its other rows and one for its part of this row.
+   * Returns what to do, because the other tag may have to be split as well.
+   */
+  private sharedRows(group: Group): (() => void)[] {
+    if (!group.inRows || group.tag.name !== "if") return [];
+    const [first, last] = [rowOf(group.open), rowOf(group.close)];
+    if (first === last || parent(first) !== parent(last)) return [];
+    return [last, first].flatMap((row) => {
+      const atEnd = row === last;
+      const edge = atEnd ? group.close : group.open;
+      const things = all(row, (el) => isMarker(el) || (isW(el, "r") && hasContent(el)));
+      const at = things.indexOf(edge);
+      const [above, below] = [things.slice(0, at), things.slice(at + 1)];
+      const [mine, others] = atEnd ? [above, below] : [below, above];
+      const groupOf = (el: Element): Group | null => (isMarker(el) ? this.tag(el).group : null);
+      const isWhole = (el: Element): boolean => groupMarkers(groupOf(el) ?? group).every((m) => !groupOf(el) || mine.includes(m));
+      const isClaimed = others.some((el) => {
+        const other = groupOf(el);
+        return other?.inRows && el === (atEnd ? other.open : other.close) && rowOf(other.open) !== rowOf(other.close);
+      });
+      // With an 'else' in this row, it has parts of two branches.
+      if (!isClaimed || !mine.some((el) => !groupOf(el)) || !mine.every(isWhole) || group.separators.some((m) => rowOf(m) === row)) return [];
+      return [() => this.splitOff(group, row, atEnd)];
+    });
+  }
+
+  /** Give the part of a row that belongs to an 'if' tags of its own. */
+  private splitOff(group: Group, row: Element, atEnd: boolean): void {
+    const edge = atEnd ? group.close : group.open;
+    const twin = (tag: Tag): Element => this.marker(new Tag(tag.name, new Map(tag.attrs).set(PART, "true"), tag.closing, tag.raw));
+    const [open, close] = [twin(group.tag), twin(this.tag(group.close))];
+    // The end of a row below the 'else' belongs to the 'else'.
+    const separators = atEnd ? group.separators.map((m) => twin(this.tag(m))) : [];
+    const part: Group = { tag: this.tag(open), open, separators, close, inRows: false };
+    for (const m of groupMarkers(part)) this.tag(m).group = part;
+    if (atEnd) {
+      const p = paragraphsOf(row)[0]!;
+      const start = children(p).find((c) => !isW(c, "pPr")) ?? null;
+      for (const m of [open, ...separators]) p.insertBefore(m, start);
+      before(edge, close);
+      before(row, tagRow([edge]));
+    } else {
+      before(edge, open);
+      append(paragraphsOf(row).at(-1)!, close);
+      after(row, tagRow([edge]));
+    }
+    markersIn(this.root).forEach((m, i) => this.order.set(m, i));
+    this.moved.clear();
+    this.groups.push(part);
+    this.place(part);
+  }
+
+  /**
    * A row can end with tags for the rows below it, as in 'Phone | 123 [:if][if]'. The second 'if' is about the next row,
    * not this one, so such tags get a row of their own.
    */
@@ -428,6 +500,10 @@ export class Story {
     }
   }
 }
+
+const rowOf = (marker: Element): Element => ancestor(marker, "tr")!;
+/** The paragraphs of a row's own cells, without those of tables inside them. */
+const paragraphsOf = (row: Element): Element[] => children(row).flatMap(children).filter((c) => isW(c, "p"));
 
 /** Move markers into a new row that has nothing else. */
 export function tagRow(markers: Element[]): Element {

@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { maskedSummary } from "../src/check.ts";
 import { checkTemplate, maskedReport } from "../src/index.ts";
 import { lines, render, template, type Block, type Parts } from "./helpers.ts";
 
@@ -94,4 +95,43 @@ test("the report to share has no names, wording or data", async () => {
   assert.doesNotMatch(report.replaceAll("SECRETS(", ""), /secret|ltd|dear|1234567/i);
   assert.match(report, /SECRETS\(\$\{n\d+\}, 'x', 999\)/);
   assert.match(report, /has no <\/wr:foreach>/);
+  assert.doesNotMatch(maskedSummary([checked, await checkTemplate(whole)]).replaceAll("SECRETS(", ""), /secret|ltd|dear|1234567/i);
+});
+
+const SPLIT = "<shop><o>1</o><o>2</o></shop>";
+const [LOOP, NO] = [EACH("/shop/o", "o"), IF("/shop/none")];
+const table = async (...rows: Parts[][]): Promise<unknown> => {
+  const t = template([{ rows }]);
+  assert.deepEqual((await checkTemplate(t)).problems, []);
+  return lines(await render(t, { xml: SPLIT }))[0];
+};
+
+test("a row that a condition and a loop share", async () => {
+  const yes = IF("/shop");
+  const [middle, end]: Parts[][] = [[["c", FI], [LOOP, OUT("${o}")]], ["d", ["e", DONE]]];
+  const looped = [["c", "1"], ["d", "e"], ["c", "2"], ["d", "e"]];
+  assert.deepEqual(await table([[yes, "a"], "b"], middle!, end!), [["a", "b"], ...looped]);
+  assert.deepEqual(await table([[NO, "a"], "b"], middle!, end!), [["", "1"], ["d", "e"], ["", "2"], ["d", "e"]]);
+  assert.deepEqual(await table([[NO, "a"], "b"], [ELSE, "k"], middle!, end!), [["", "k"], ...looped]);
+  // the other way round: the loop ends where the condition begins
+  const loop: Parts[] = [[LOOP, OUT("${o}")], "b"];
+  const after: Parts[][] = [["d", ["e", FI]], ["z", "y"]];
+  assert.deepEqual(await table(loop, [["c", DONE], [yes, "m"]], ...after), [["1", "b"], ["c", "m"], ["2", "b"], ["c", "m"], ["d", "e"], ["z", "y"]]);
+  assert.deepEqual(await table(loop, [["c", DONE], [NO, "m"]], ...after), [["1", "b"], ["c", ""], ["2", "b"], ["c", ""], ["z", "y"]]);
+  // two conditions
+  assert.deepEqual(await table([[yes, "a"], "b"], [["c", FI], [NO, "m"]], ...after), [["a", "b"], ["c", ""], ["z", "y"]]);
+  assert.deepEqual(await table([[NO, "a"], "b"], [["c", FI], [NO, "m"]], ...after), [["z", "y"]]);
+});
+
+test("closing tags in the wrong order, with nothing or something between them", async () => {
+  const same = template([[LOOP, IF("${o} = 2"), OUT("${o}")], ["x"], [DONE, FI], "end"]);
+  assert.deepEqual((await checkTemplate(same)).problems, []);
+  assert.deepEqual(lines(await render(same, { xml: SPLIT })), ["2", "x", "end"]);
+
+  const { problems: [problem] } = await checkTemplate(template(["Before", [LOOP, IF("/shop"), "Secret"], ["x", DONE], ["More", FI], "After"]));
+  assert.match(problem!.message, /<\/wr:forEach> doesn't match: expected <\/wr:if> for <wr:if/);
+  assert.deepEqual(problem!.layout!.map((o) => o.place), ["body", "body", "body"]);
+  const short = maskedSummary([{ problems: [problem!], outline: [], datasources: [], parameters: [] }]);
+  assert.match(short, /^ {3}1 {2}<\/wr:foreach> doesn't match: expected <\/wr:if> for <wr:if select="\/n1">\n/);
+  assert.match(short, /\n {6}body: \.\.\. <\/wr:foreach>\n {6}body: \.\.\. <\/wr:if>$/);
 });

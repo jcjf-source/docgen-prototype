@@ -10,7 +10,9 @@ import { DocgenError } from "./errors.ts";
 import { isPdf } from "./pdf.ts";
 
 const FILTERS: Record<string, string> = {
-  pdf: "pdf", rtf: "rtf", html: "html:HTML (StarWriter):EmbedImages", txt: "txt:Text (encoded):UTF8",
+  // Word also keeps the empty page before a section that starts on an odd or even page.
+  pdf: `pdf:writer_pdf_Export:${JSON.stringify({ IsSkipEmptyPages: { type: "boolean", value: "false" } })}`,
+  rtf: "rtf", html: "html:HTML (StarWriter):EmbedImages", txt: "txt:Text (encoded):UTF8",
 };
 const PICTURES: Record<string, string> = { png: "-png", jpg: "-jpeg" };
 export const FORMATS = ["docx", ...Object.keys(FILTERS), ...Object.keys(PICTURES)];

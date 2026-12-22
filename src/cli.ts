@@ -4,7 +4,7 @@ import { readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-import { checkTemplate, fullOutline, maskedReport, type CheckedFile } from "./check.ts";
+import { checkTemplate, fullOutline, maskedReport, maskedSummary, type CheckedFile } from "./check.ts";
 import { convert, FORMATS } from "./convert.ts";
 import { makeSource, type Source } from "./datasources.ts";
 import { Engine } from "./engine.ts";
@@ -127,6 +127,7 @@ async function check(args: string[]): Promise<void> {
   if (values.report) {
     const kinds = [...new Set(others.map((f) => extname(f).toLowerCase()))].join(", ");
     await writeFile(values.report, maskedReport(checked, VERSION) + (others.length ? `\nNot checked: ${others.length} other files (${kinds})\n` : ""));
+    if (bad) console.log(`\nThe problems in short, without names and wording, with the number of templates that have each:\n${maskedSummary(checked)}\n`);
     console.log(`Report without names and wording: ${values.report}. Please read it before you share it.`);
   }
 }

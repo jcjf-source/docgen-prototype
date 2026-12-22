@@ -7,7 +7,7 @@ import { DocgenError, errorMessage } from "./errors.ts";
 import { toText } from "./formats.ts";
 import { isYes } from "./names.ts";
 
-export const NO_FIELDS = "this PDF has no form fields to fill";
+export const NO_FIELDS = "this PDF has no form fields to fill, so it was copied as it is";
 export const isPdf = (data: Uint8Array): boolean => Buffer.from(data.buffer, data.byteOffset, Math.min(data.length, 1024)).includes("%PDF-");
 
 async function open(data: Uint8Array): Promise<{ pdf: PDFDocument; fields: PDFField[] }> {
@@ -32,7 +32,10 @@ export async function fillPdf(
 ): Promise<Uint8Array> {
   const { pdf, fields } = await open(data);
   const blanks = fields.filter(canFill);
-  if (!blanks.length) throw new DocgenError(NO_FIELDS);
+  if (!blanks.length) {
+    problem("", NO_FIELDS);
+    return data;
+  }
   const font = await pdf.embedFont(StandardFonts.Helvetica);
   const letters = new Set(font.getCharacterSet());
   for (const field of blanks) {

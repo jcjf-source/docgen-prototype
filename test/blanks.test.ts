@@ -161,6 +161,9 @@ test("PDF forms", async () => {
   await assert.rejects(convert(r.data, "docx"), /can only be made into pdf/);
   const empty = await PDFDocument.create();
   empty.addPage();
-  await assert.rejects(render(await empty.save(), { json: DATA }), /no form fields/);
-  assert.match((await checkTemplate(await empty.save())).problems[0]!.message, /no form fields/);
+  const flat = await empty.save();
+  const same = await render(flat, { json: DATA });
+  assert.deepEqual(same.data, flat);
+  assert.match(same.issues[0]!.message, /no form fields to fill, so it was copied/);
+  assert.deepEqual((await checkTemplate(flat)).problems, []);
 });
