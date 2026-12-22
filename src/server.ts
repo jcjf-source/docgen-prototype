@@ -6,6 +6,7 @@ import { children, parseXml, type Element } from "./dom.ts";
 import { DocgenError, errorMessage } from "./errors.ts";
 import { folderLoader } from "./files.ts";
 import { metrics, tagTree } from "./inspect.ts";
+import { isPdf } from "./pdf.ts";
 import { generate, templateBytes, type TemplateRequest } from "./service.ts";
 import { VERSION } from "./version.ts";
 
@@ -143,8 +144,8 @@ export function makeServer(options: ServerOptions = {}): Server {
     const template = await templateBytes(request, loader);
     const Tag = request.Tag ?? null;
     if (kind === "tagtree") return { body: { Tag, Xml: base64(tagTree(template)) } };
-    const { datasources, parameters } = metrics(template);
-    return { body: { TemplateType: "docx", Datasources: datasources, Vars: parameters, Tag } };
+    const { datasources, parameters, blanks } = await metrics(template);
+    return { body: { TemplateType: isPdf(template) ? "pdf" : "docx", Datasources: datasources, Vars: [...new Set([...parameters, ...blanks])], Tag } };
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {

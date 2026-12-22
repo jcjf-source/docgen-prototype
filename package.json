@@ -1,6 +1,6 @@
 {
   "name": "docgen-prototype",
-  "version": "0.2.0",
+  "version": "0.2.3",
   "description": "Word-template document generation that reads Windward-style templates and data",
   "private": true,
   "type": "module",
@@ -28,6 +28,7 @@
     "docgen": "node --disable-warning=ExperimentalWarning src/cli.ts"
   },
   "dependencies": {
+    "@cantoo/pdf-lib": "^2.11.1",
     "@xmldom/xmldom": "^0.9.12",
     "entities": "^9.0.0",
     "fflate": "^0.8.4",

@@ -1,10 +1,10 @@
 /** Merge a Word template with data. */
 import { imageSize } from "image-size";
 
+import { blankText, fillControl, fillFormField } from "./blanks.ts";
 import { fillChart, type Series } from "./charts.ts";
 import {
-  isJsonContainer, JsonPath, refsIn, replaceRefs, scalar, type Item, type Source, type SourceKind,
-} from "./datasources.ts";
+  isJsonContainer, JsonPath, refsIn, replaceRefs, scalar, type Item, type Source, type SourceKind, isXPath } from "./datasources.ts";
 import {
   A, after, all, allW, ancestor, append, before, C, child, children, cleanText, copy, is, isElement, isW, makeW,
   next, parent, parseXml, PIC, prepend, previous, R, remove, setText, setW, W, W14, WP, type Element,
@@ -14,8 +14,11 @@ import { formatDate, formatNumber, parseFormat, toDate, toNumber, toText } from 
 import { flatten, Formula, truthy } from "./formula.ts";
 import { htmlRuns, isUrl, putProperty } from "./html.ts";
 import { copyPartRels, importBlocks } from "./merge.ts";
-import { Package, storyParts } from "./package.ts";
-import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, Story, SYNTHETIC, tagRow, type Group, type Tag } from "./tags.ts";
+import { findByName, isContainer, isYes, records, type Scope } from "./names.ts";
+import { hasWindwardTags, Package, storyParts } from "./package.ts";
+import { fillPdf, isPdf } from "./pdf.ts";
+import { TagStore } from "./tagstore.ts";
+import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, Story, SYNTHETIC, tagRow, UNREAD, type Group, type Tag } from "./tags.ts";
 
 const EMU_PER_TWIP = 635;
 const EMU_PER_PIXEL = 9525;
@@ -44,7 +47,7 @@ export interface ImportInfo {
 }
 
 export interface Result {
-  /** The merged .docx file. */
+  /** The merged .docx file, or the filled PDF form when the template is a PDF. */
   data: Uint8Array;
   issues: Issue[];
   imports: ImportInfo[];
@@ -77,7 +80,13 @@ export class Engine {
   protected pkg!: Package;
   protected story!: Story;
   private cells: Cell[] = [];
+  /** The records that enclosing loops are at, the innermost last. */
+  private readonly context: Item[] = [];
+  private tagCount = 0;
+  /** In a Windward template, other content controls are for the reader to fill in, so they are left alone. */
+  private windward = false;
   private depth = 0;
+  private canBreak = false;
 
   constructor(options: EngineOptions = {}) {
     this.sources = new Map(Object.entries(options.sources ?? {}));
@@ -88,15 +97,23 @@ export class Engine {
     }
   }
 
-  /** Merge one template. Use a new Engine for each document. */
+  /** Merge one template, a Word document or a PDF form. Use a new Engine for each document. */
   async render(template: Uint8Array): Promise<Result> {
     for (const [name, { source, select }] of Object.entries(this.datasets)) {
       const from = this.source(source);
       this.variables.set(name, { items: await from.query(select, this.resolve), source: from });
       if (!this.sources.has(name)) this.sources.set(name, from);
     }
+    if (isPdf(template)) return { data: await this.pdf(template), issues: this.issues, imports: this.imports };
     const pkg = new Package(template);
+    this.windward = hasWindwardTags(pkg);
     await this.renderPackage(pkg);
+    if (!this.tagCount) {
+      this.issues.push({
+        type: "Verify", tag: "",
+        message: "nothing was filled in, because the template has no tags, merge fields, form fields, named content controls or {{name}} placeholders",
+      });
+    }
     return { data: pkg.save(), issues: this.issues, imports: this.imports };
   }
 
@@ -106,19 +123,25 @@ export class Engine {
     const outer = { pkg: this.pkg, story: this.story, cells: this.cells };
     this.pkg = pkg;
     for (const part of storyParts(pkg)) await this.renderStory(part);
+    // Word would ask to reconnect to the mail merge's own data.
+    for (const part of pkg.related(pkg.main, "/settings")) if (pkg.has(part)) allW(pkg.xml(part), "mailMerge").forEach(remove);
     Object.assign(this, outer);
     this.depth -= 1;
   }
 
   private async renderStory(part: string): Promise<void> {
     const root = this.pkg.xml(part);
-    this.story = new Story(root, part);
+    this.story = new Story(root, part, !this.windward, this.windward ? new TagStore(this.pkg) : null);
     this.cells = [];
+    this.tagCount += this.story.tags.size;
+    for (const raw of this.story.unread) this.issues.push({ type: "Verify", tag: "", message: `${UNREAD}: ${raw}` });
+    for (const { tag, message } of this.story.problems) this.issue("Verify", message, tag);
     if (!this.story.tags.size) return;
     const isMain = part === this.pkg.main;
     const tops = isMain ? [child(root, "body")!] : isW(root, "footnotes") || isW(root, "endnotes") ? children(root) : [root];
     for (const top of tops) await this.runContainer(top);
     finish(root);
+    if (isMain) addSections(tops[0]!);
   }
 
   // ---- values -----------------------------------------------------------------------------------
@@ -163,10 +186,15 @@ export class Engine {
     return out;
   };
 
+  /** The record that the innermost loop is at. A loop over plain values has none, so then it is the one around it. */
+  private get current(): Item {
+    return this.context.findLast(isElement);
+  }
+
   protected formula(text: string, source: Source | null): Promise<unknown> {
     return new Formula(text, {
       resolve: async (ref) => (await this.resolve(ref)).map(scalar),
-      data: async (select) => (await (source ?? this.source("")).query(select, this.resolve)).map(scalar),
+      data: async (select) => (await (source ?? this.source("")).query(select, this.resolve, this.current)).map(scalar),
       totals: this.totals,
     }).evaluate();
   }
@@ -180,9 +208,11 @@ export class Engine {
   protected async evaluate(text: string, tag: Tag, mode: Mode = "value"): Promise<Item[]> {
     const source = this.tagSource(tag);
     const { kind, body } = this.classify(text, source, mode);
+    const own = kind === "query" && /^\(*\$\{/.test(body) ? this.sourceOf(body.replace(/^\(+/, ""), tag) : null;
+    if (own) return own.query(body, this.resolve, this.current);
     if (kind === "equation") return listed(await this.formula(body, source));
     if (kind === "variable") return this.resolve(body);
-    if (kind === "query") return (source ?? this.source(tag.get("datasource"))).query(body, this.resolve);
+    if (kind === "query") return (source ?? this.source(tag.get("datasource"))).query(body, this.resolve, this.current);
     return kind === "nothing" ? [] : [await replaceRefs(body, this.refText)];
   }
 
@@ -193,6 +223,8 @@ export class Engine {
     const forced = select.startsWith("!");
     if (forced) select = select.slice(1).trim();
     if (!select) return { kind: "nothing", body: "" };
+    // '/${order}[paid]' and '/${order}/item' are written for '${order}[paid]' and '${order}/item'. In text a slash is a slash.
+    if (mode !== "value") select = select.replace(/(^|[\s(])\/+(?=\$\{[^{}]*\}\s*[[/])/g, "$1");
     const whole = /^\$\{([^{}]*)\}$/.exec(select);
     if (whole) return { kind: "variable", body: whole[1]! };
     // A path below a record, such as ${order}/item[@code='a']. In a condition, what follows the path decides.
@@ -202,6 +234,10 @@ export class Engine {
       return { kind: "variable", body: `${below[1]}.${below[2]}` };
     }
     if (forced || mode === "query" || looksLikeQuery(select, source)) return { kind: "query", body: select };
+    const mayBeXPath = !source || source.kind === "xml";
+    // A record or value with a test, such as ${order.total}[. > 5].
+    if (mayBeXPath && /^\$\{[^{}]*\}\s*\[[^]*[=<>(][^]*\]/.test(select) && isXPath(select)) return { kind: "query", body: select };
+    if (mode === "condition" && mayBeXPath && !isEquation(select) && isXPath(select)) return { kind: "query", body: select };
     return { kind: mode === "condition" || /^[\d.]+$/.test(select) ? "equation" : "text", body: select };
   }
 
@@ -228,7 +264,84 @@ export class Engine {
       // The node is there but empty: true, unless the tag says notEmpty.
       return (isElement(found) && children(found).length > 0) || tag.get("notempty").toLowerCase() !== "true";
     }
-    return select.trim().startsWith("!") || truthy(value); // a query asks only whether something was found
+    // A query, or a path such as /order/reply, asks only whether something was found, also when that is 'No' or 0.
+    return select.trim().startsWith("!") || (this.sourceOf(select, tag)?.kind === "xml" && isPath(select) && typeof found !== "boolean" && typeof found !== "number") || truthy(value);
+  }
+
+  // ---- blanks that have only a name -----------------------------------------------------------------
+
+  /** Where to look for a name: the current records, then variables, then the data sources. */
+  private scopes(): Scope[] {
+    const current = [...this.context].reverse().map((item) => ({ items: [item] }));
+    const variables = [...this.variables].map(([name, { items, index }]) => ({ name, items: index === undefined ? items : [items[index]] }));
+    const sources = [...this.sources].flatMap(([name, { root }]) => (root === undefined ? [] : [{ name, items: [root] }]));
+    return [...current, ...variables, ...sources];
+  }
+
+  /** The value for a blank, or undefined, with an issue, when it has to stay as it is. */
+  protected blankValue(names: string[], raw: string): unknown {
+    const report = (type: IssueType, message: string): void => void this.issues.push({ type, message, tag: raw });
+    let found: Item[] | null = null;
+    try {
+      const scopes = this.scopes();
+      for (const name of names) found ??= name ? findByName(name, scopes) : null;
+    } catch (error) {
+      if (!(error instanceof DocgenError)) throw error;
+      report("Select", error.message);
+      return undefined;
+    }
+    if (!found?.length) {
+      report("NodeDoesNotExist", `the data has nothing named '${names[0]}', so this was left as it is`);
+      return undefined;
+    }
+    if (isContainer(found[0])) {
+      report("Select", `'${names[0]}' is a group of values in the data, not one value, so this was left as it is`);
+      return undefined;
+    }
+    if (found.length > 1) report("Select", `the data has ${found.length} values for '${names[0]}'; the first was used`);
+    return scalar(found[0]);
+  }
+
+  private blank(tag: Tag, marker: Element, at: Place): Element[] {
+    const original = this.story.originals.get(markerId(marker))?.map(clone);
+    const asItWas = (): Element[] => original ?? textRuns(tag.raw, at.near, at.format);
+    const value = this.blankValue([tag.get("name"), tag.get("title")], tag.raw);
+    if (value === undefined) return asItWas();
+    const runs = (text: string, format: Element | null): Element[] => textRuns(text, at.near, format);
+    try {
+      if (original && tag.get("control")) fillControl(original[0]!, value, runs);
+      else if (original && tag.get("form")) return fillFormField(original, tag.get("form"), value, runs);
+      else return runs(blankText(tag, value), at.format);
+      return original;
+    } catch (error) {
+      if (!(error instanceof DocgenError)) throw error;
+      this.issue("Type", error.message, tag);
+      return this.story.originals.get(markerId(marker))!.map(clone);
+    }
+  }
+
+  private pdf(template: Uint8Array): Promise<Uint8Array> {
+    // Names from form designers look like 'form1[0].page1[0].LastName[0]', so the last part alone also counts.
+    const value = (name: string): unknown => this.blankValue([name, name.split(".").at(-1)!], name);
+    return fillPdf(template, value, (tag, message) => this.issues.push({ type: "Type", message, tag }));
+  }
+
+  /** {{#name}} or TableStart:name: once for each record, or once if the value is true. */
+  private async *section(group: Group): AsyncGenerator<number> {
+    const { tag, separators } = group;
+    const name = tag.get("name");
+    const found = findByName(name, this.scopes());
+    if (!found) this.issue("NodeDoesNotExist", `the data has nothing named '${name}'`, tag);
+    const items = records(found ?? []).filter((item) => isContainer(item) || (scalar(item) !== null && scalar(item) !== ""));
+    const only = items.length === 1 && !isContainer(items[0]) ? scalar(items[0]) : null;
+    const no = only !== null && !isYes(only) && !truthy(only);
+    const shown = tag.get("inverse") ? items.length > 0 && !no ? [] : [null] : no ? [] : items;
+    for (const item of shown) {
+      if (item !== null) this.context.push(item);
+      yield 0;
+      if (item !== null) this.context.pop();
+    }
+    if (!shown.length && separators.length) yield 1;
   }
 
   private issue(type: IssueType, message: string, tag: Tag): void {
@@ -242,6 +355,8 @@ export class Engine {
     const { tag, separators } = group;
     if (tag.name === "foreach") {
       yield* this.loop(tag);
+    } else if (tag.name === "section") {
+      yield* this.section(group);
     } else if (tag.name === "if") {
       if (await this.condition(tag.select, tag)) yield 0;
       else if (separators.length) yield 1;
@@ -275,7 +390,9 @@ export class Engine {
     for (let i = begin, count = 1; i <= end; i += step, count++) {
       this.variables.set(name, { items, index: i, source });
       if (status) this.variables.set(status, { items: [{ index: i, count, first: count === 1, last: i + step > end }] });
+      this.context.push(items[i]);
       yield 0;
+      this.context.pop();
     }
     for (const [n, variable] of saved) {
       if (variable) this.variables.set(n, variable);
@@ -286,10 +403,13 @@ export class Engine {
   // ---- blocks ------------------------------------------------------------------------------------------
 
   private async runContainer(container: Element): Promise<void> {
+    const outer = this.canBreak;
+    this.canBreak = isW(container, "body") && this.depth === 1; // Word has sections only there
     const blocks = children(container).filter((c) => !isW(c, "tcPr") && !isW(c, "sectPr"));
     blocks.forEach(remove);
     const section = child(container, "sectPr") ?? null;
     for (const block of await this.runBlocks(blocks)) container.insertBefore(block, section);
+    this.canBreak = outer;
   }
 
   /**
@@ -323,8 +443,16 @@ export class Engine {
         let count = 0;
         for await (const choice of this.choices(group)) {
           const piece = await this.runBlocks(segments[choice]!.map(clone));
-          if (count++ && group.tag.get("break")) this.pageBreak(piece[0]!, group.tag);
-          current = join(current, piece[0]!);
+          const type = breakOf(group.tag);
+          if (type && this.canBreak) {
+            current.setAttribute(SECTION, type);
+            out.push(current);
+            current = piece[0]!;
+          } else {
+            if (type && count) prependRun(piece[0]!, this.pageBreak(piece[0]!, group.tag));
+            current = join(current, piece[0]!);
+          }
+          count += 1;
           if (piece.length > 1) {
             out.push(current, ...piece.slice(1, -1));
             current = piece.at(-1)!;
@@ -336,13 +464,12 @@ export class Engine {
     return out;
   }
 
-  private pageBreak(p: Element, tag: Tag): void {
-    if (tag.get("break") !== "page") this.issue("Verify", `break='${tag.get("break")}' was output as a page break`, tag);
+  /** For a loop in a place that can't have sections, such as a header, or inside one paragraph. */
+  private pageBreak(p: Element, tag: Tag): Element {
+    if (breakOf(tag) !== "nextPage") this.issue("Verify", `break='${tag.get("break")}' was output as a page break`, tag);
     const run = makeW(p, "r");
     append(run, makeW(p, "br", { type: "page" }));
-    const format = child(p, "pPr");
-    if (format) after(format, run);
-    else prepend(p, run);
+    return run;
   }
 
   // ---- paragraphs -----------------------------------------------------------------------------------------
@@ -396,6 +523,7 @@ export class Engine {
       const made: Element[] = [];
       let chosen = false;
       for await (const choice of this.choices(group)) {
+        if (chosen && breakOf(tag)) made.push(this.pageBreak(p, tag));
         chosen = true;
         made.push(...(await this.runNodes(segments[choice]!.map(clone), p)).done);
       }
@@ -458,6 +586,9 @@ export class Engine {
       case "import":
         mark(p, OUTPUT);
         return this.import(tag, at);
+      case "blank":
+        mark(p, OUTPUT);
+        return this.blank(tag, marker, at);
       case "bookmark": {
         const name = toText(await this.value(tag.select || tag.get("name"), tag)).replace(/[^\p{L}\p{N}_]/gu, "_").slice(0, 40);
         const id = String(100_000 + Number(markerId(marker)));
@@ -685,16 +816,20 @@ export class Engine {
     const out: Element[] = [];
     for (let row = pending.shift(); row; row = pending.shift()) {
       const current = row;
-      const start = markersIn(row).find((m) => {
+      const starts = markersIn(row).filter((m) => {
         const { group } = this.story.tag(m);
         return group?.inRows && markerId(group.open) === markerId(m) && ancestor(m, "tr") === current;
       });
+      const here = new Set(markersIn(row).map(markerId));
+      // Tags that go on in other rows come first; those that begin and end in this row are then done in each copy of it.
+      const start = starts.find((m) => !here.has(markerId(this.story.tag(m).group!.close))) ?? starts[0];
       const group = start && this.story.tag(start).group;
       if (!group) {
         if (row.hasAttribute(SYNTHETIC)) continue;
         if (!isW(row, "tr") || (await this.runCells(row))) out.push(row);
         continue;
       }
+      if (breakOf(group.tag)) this.issue("Verify", "a page break between the rows of a table was left out", group.tag);
       const region = [row];
       while (!markersIn(region.at(-1)!).some((m) => markerId(m) === markerId(group.close))) {
         const following = pending.shift();
@@ -726,10 +861,11 @@ export class Engine {
       dropMarkers(piece, group);
       out.push(...(await this.runRows([piece])));
     }
-    if (!chosen && tag.name !== "foreach" && tag.get("deleterow").toLowerCase() === "false") {
+    if (!chosen && tag.name !== "foreach") {
+      // Only the row's other cells are left. If they are empty too, the row goes, unless the tag says deleteRow='false'.
       keepSegment(row, group, -1);
       dropMarkers(row, group);
-      out.push(...(await this.runRows([row])));
+      out.push(...(await this.runRows([row])).filter((r) => hasContent(r) || tag.get("deleterow").toLowerCase() === "false"));
     }
     return out;
   }
@@ -764,10 +900,16 @@ export class Engine {
     const extra: Element[] = [];
     const back: Element[] = [];
     const segments: Element[][] = [[]];
-    type Where = number | "before" | "after";
     let place = "before" as Where;
     for (const row of region) {
+      if (group.separators.some((m) => markersIn(row).some((el) => markerId(el) === markerId(m)))) {
+        place = this.splitBranches(row, group, segments, place, extra, back);
+        continue;
+      }
       const places: Where[] = [];
+      const inRow = new Set(markersIn(row).map(markerId));
+      // The text in a pair that is all in this row counts by itself.
+      const isEmptyPair = (el: Element): boolean => inRow.has(markerId(this.story.tag(el).group?.close ?? el)) && this.story.tag(el).group !== null;
       let closes = false;
       let tagged = false;
       for (const el of all(row, (e) => isMarker(e) || isW(e, "r"))) {
@@ -782,7 +924,7 @@ export class Engine {
           } else {
             place = segments.push([]) - 1;
           }
-        } else if (hasContent(el) || (isMarker(el) && !this.story.tag(el).closing)) {
+        } else if (hasContent(el) || (isMarker(el) && !this.story.tag(el).closing && !isEmptyPair(el))) {
           places.push(place);
         }
       }
@@ -807,12 +949,55 @@ export class Engine {
     return { made, back };
   }
 
+  /**
+   * A row with an 'else' or 'case' can hold the end of one branch and the start of the next, such as '[:forEach][else] None'.
+   * Each branch gets a copy of the row with its own part, and tags alone get a row that is not output.
+   */
+  private splitBranches(row: Element, group: Group, segments: Element[][], start: Where, extra: Element[], back: Element[]): Where {
+    let place = start;
+    const things: { el: Element; place: Where }[] = [];
+    /** The branches that have a part of this row, even an empty one. */
+    const branches = new Set<number>(typeof start === "number" ? [start] : []);
+    for (const el of all(row, (e) => isMarker(e) || isW(e, "r"))) {
+      const id = isMarker(el) ? markerId(el) : "";
+      if (id && id === markerId(group.close)) place = "after";
+      else if (id && id === markerId(group.open)) place = segments.length - 1;
+      else if (id && group.separators.some((m) => markerId(m) === id)) place = segments.push([]) - 1;
+      else if (isMarker(el) || hasContent(el)) things.push({ el, place });
+      if (typeof place === "number") branches.add(place);
+    }
+    const shows = (p: Where): boolean => things.some((t) => t.place === p && (!isMarker(t.el) || !this.story.tag(t.el).group));
+    // Text outside the group is there whichever branch is chosen.
+    const isShared = [...branches].some(shows) && (shows("before") || shows("after"));
+    for (const branch of [...branches].filter((b) => isShared || things.some((t) => t.place === b))) {
+      const mine = things.filter((t) => t.place === branch).map((t) => t.el);
+      if (!shows(branch) && !isShared) {
+        segments[branch]!.push(tagRow(mine.map(clone)));
+        continue;
+      }
+      const piece = clone(row);
+      const copies = all(piece, (e) => isMarker(e) || isW(e, "r"));
+      all(row, (e) => isMarker(e) || isW(e, "r")).forEach((el, i) => {
+        const thing = things.find((t) => t.el === el);
+        if (thing && typeof thing.place === "number" && thing.place !== branch) remove(copies[i]!);
+      });
+      dropMarkers(piece, group);
+      segments[branch]!.push(piece);
+    }
+    if (![...branches].some(shows) && things.some((t) => typeof t.place !== "number")) {
+      for (const t of things) if (typeof t.place === "number") remove(t.el);
+      dropMarkers(row, group);
+      (shows("before") ? extra : back).push(row);
+    }
+    return place;
+  }
+
   /** In '[:if][:forEach] Totals' the inner close tag must stay with the repeated rows, so it gets a row of its own. */
   private moveClosers(row: Element, close: Element, segment: Element[]): void {
     const markers = markersIn(row);
     const moved = markers.slice(0, markers.indexOf(close)).filter((m) => {
-      const { closing, group } = this.story.tag(m);
-      return closing && group?.inRows && !markers.some((o) => markerId(o) === markerId(group.open));
+      const { group } = this.story.tag(m);
+      return group?.inRows && !markers.some((o) => markerId(o) === markerId(group.open));
     });
     if (moved.length) segment.push(tagRow(moved));
   }
@@ -835,6 +1020,9 @@ export class Engine {
     return cell.falseIf;
   }
 }
+
+/** Where something in a table row is: in a branch, or before or after the whole group. */
+type Where = number | "before" | "after";
 
 /** Where a tag stands: an element of the same document, the format of its text, and whether blocks may go there. */
 export interface Place {
@@ -892,6 +1080,91 @@ function resolution(data: Uint8Array, type: string): number {
   return dpi >= 20 && dpi <= 2400 ? dpi : 914_400 / EMU_PER_PIXEL;
 }
 
+const BREAKS: Record<string, string> = { page: "nextPage", odd: "oddPage", even: "evenPage" };
+/** The kind of section that a loop starts for each record, or nothing. */
+const breakOf = (tag: Tag): string | undefined => (tag.name === "foreach" ? BREAKS[tag.get("break").toLowerCase()] : undefined);
+
+/** On a paragraph: the section ends here, and this is how the next one starts. */
+const SECTION = "docgen-section";
+
+function prependRun(p: Element, run: Element): void {
+  const format = child(p, "pPr");
+  if (format) after(format, run);
+  else prepend(p, run);
+}
+
+/**
+ * Make the section breaks that loops asked for. In Word the last paragraph of a section holds its settings, and those say
+ * how that section starts. So a section that is split gets copies of its settings, and only the first keeps its old start.
+ */
+function addSections(body: Element): void {
+  let waiting: { p: Element; start: string }[] = [];
+  let hasBefore = false;
+  for (const block of children(body)) {
+    const start = block.getAttribute(SECTION);
+    if (start) {
+      block.removeAttribute(SECTION);
+      let p = block;
+      if (!hasContent(block)) {
+        const above = previous(block);
+        const isFree = isW(above, "p") && !waiting.some((w) => w.p === above) && !sectionOf(above!);
+        if (isFree) p = above!;
+        if (isFree || !hasBefore) remove(block); // an empty last line could become an empty page
+      }
+      if (hasBefore || hasContent(block)) waiting.push({ p, start });
+      hasBefore = false;
+      continue;
+    }
+    hasBefore ||= isW(block, "tbl") || hasContent(block);
+    const settings = isW(block, "sectPr") ? block : sectionOf(block);
+    if (!settings || !waiting.length) {
+      if (settings) hasBefore = false;
+      continue;
+    }
+    const template = copy(settings);
+    waiting.forEach(({ p }, i) => putSection(p, startingWith(copy(template), i ? waiting[i - 1]!.start : null)));
+    startingWith(settings, waiting.at(-1)!.start);
+    waiting = [];
+    hasBefore = false;
+  }
+}
+
+const sectionOf = (p: Element): Element | null => {
+  const format = isW(p, "p") ? child(p, "pPr") : null;
+  return (format && child(format, "sectPr")) ?? null;
+};
+
+function putSection(p: Element, settings: Element): void {
+  let format = child(p, "pPr");
+  if (!format) {
+    format = makeW(p, "pPr");
+    prepend(p, format);
+  }
+  format.insertBefore(settings, child(format, "pPrChange") ?? null);
+}
+
+/** Set how a section starts; null leaves it as it was. Page numbers go on from the section before. */
+function startingWith(settings: Element, start: string | null): Element {
+  if (!start) return settings;
+  for (const old of children(settings).filter((c) => isW(c, "type"))) remove(old);
+  const later = children(settings).find((c) => !["headerReference", "footerReference", "footnotePr", "endnotePr"].includes(c.localName!));
+  settings.insertBefore(makeW(settings, "type", { val: start }), later ?? null);
+  child(settings, "pgNumType")?.removeAttributeNS(W, "start");
+  return settings;
+}
+
+function isEquation(text: string): boolean {
+  try {
+    new Formula(text).check();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a condition is an XPath to a node, such as /a/b, ./b or ${a}/b, and not a variable alone. */
+const isPath = (select: string): boolean => /^\s*\(*\s*(\.{0,2}\/|\$\{[^{}]*\}\s*[[/])/.test(select);
+
 /** Remove the paragraphs that held only control tags, and leave the part valid. */
 function finish(root: Element): void {
   for (const p of allW(root, "p")) {
@@ -905,6 +1178,7 @@ function finish(root: Element): void {
 }
 
 function removable(p: Element): boolean {
+  if (p.hasAttribute(SECTION)) return false;
   const format = child(p, "pPr");
   if (format && child(format, "sectPr")) return false;
   const [above, below, home] = [previous(p), next(p), parent(p)!];

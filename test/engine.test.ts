@@ -86,7 +86,7 @@ test("nested tags that open or close together in a table cell, with their partne
 });
 
 test("pairs that overlap in a table are reported", async () => {
-  const across = template([["<wr:if select='1'>"], { rows: [[["</wr:if>", LOOP, WHO]]] }, [END]]);
+  const across = template([[LOOP], { rows: [[["x", END, LOOP, WHO]]] }, [END]]);
   await assert.rejects(render(across, { xml: XML }), /overlap/);
 });
 

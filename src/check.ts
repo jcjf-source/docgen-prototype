@@ -3,17 +3,21 @@
  * wrong or not supported. Nothing is written into the templates.
  */
 import { checkQuery, refsIn, type Item, type Source } from "./datasources.ts";
-import { all, allW, ancestor, children, isW, parent, type Element } from "./dom.ts";
+import { all, allW, ancestor, attributesOf, children, isW, parent, type Element } from "./dom.ts";
 import { Engine, type Mode } from "./engine.ts";
 import { DocgenError, errorMessage } from "./errors.ts";
 import { Formula } from "./formula.ts";
-import { Package, storyParts } from "./package.ts";
-import { DRAWING_TAG, hasContent, isMarker, markerId, parseTags, Story, type Group, type Tag } from "./tags.ts";
+import { hasWindwardTags, Package, storyParts } from "./package.ts";
+import { isPdf, pdfFieldNames } from "./pdf.ts";
+import { TagStore } from "./tagstore.ts";
+import { DRAWING_TAG, hasContent, isMarker, isPaired, markerId, parseTags, Story, Tag, UNREAD, type Group } from "./tags.ts";
 
 export interface Problem {
   message: string;
   /** The tag as it was written, or nothing when the problem is not about one tag. */
   tag: string;
+  /** For tags that don't match up: the tags around them, and where they are. */
+  layout?: Outline[];
 }
 
 export interface Outline {
@@ -33,17 +37,22 @@ export interface Checked {
 
 export async function checkTemplate(data: Uint8Array): Promise<Checked> {
   let outline: Outline[] = [];
+  const unread: string[] = [];
   try {
-    outline = outlineOf(new Package(data));
+    if (isPdf(data)) return await checkPdf(data);
+    outline = outlineOf(new Package(data), unread);
   } catch (error) {
     return { problems: [{ message: describe(error), tag: "" }], outline, datasources: [], parameters: [] };
   }
   const tags = outline.flatMap((o) => o.tags).filter((t) => t !== null);
+  const missed = unread.map((raw) => ({ message: `${UNREAD}: ${raw}`, tag: "" }));
+  if (!tags.length) return { problems: missed, outline, datasources: [], parameters: [] };
   const probe = new Probe();
+  probe.problems.push(...missed);
   try {
     probe.problems.push(...(await probe.render(data)).issues.filter((i) => i.message !== "the chart has no data"));
   } catch (error) {
-    probe.problems.push({ message: describe(error), tag: "" });
+    probe.problems.push({ message: describe(error), tag: "", layout: around(outline, describe(error)) });
   }
   // The engine meets a tag again for every branch around it.
   const seen = new Map(probe.problems.map((p) => [p.message + "\n" + p.tag, p]));
@@ -54,6 +63,45 @@ export async function checkTemplate(data: Uint8Array): Promise<Checked> {
     datasources: [...new Set(tags.map((t) => t.get("datasource")).filter(Boolean))],
     parameters: [...used].filter((name) => name && !defined.has(name)),
   };
+}
+
+/** The part of the outline that a message about tags that don't match up is about. */
+function around(outline: Outline[], message: string): Outline[] {
+  const named = parseTags(message);
+  const open: { tag: Tag; line: number }[] = [];
+  const groups: { raw: string; from: number; to: number }[] = [];
+  for (const [line, { tags }] of outline.entries()) {
+    for (const tag of tags) {
+      if (!tag || !isPaired(tag)) continue;
+      if (!tag.closing) {
+        open.push({ tag, line });
+        continue;
+      }
+      const at = open.findLastIndex((o) => o.tag.name === tag.name);
+      if (at !== open.length - 1 && named[0]?.closing) {
+        // This is the first tag that doesn't match: show where its own group and the one still open begin, and what follows.
+        const from = open[at < 0 ? open.length - 1 : at]?.line ?? line;
+        return shorten(outline.slice(Math.max(from - 1, 0), line + 1), outline.slice(line + 1, line + 9));
+      }
+      for (const o of at < 0 ? [] : open.splice(at)) groups.push({ raw: o.tag.raw, from: o.line, to: line });
+    }
+  }
+  for (const o of open) groups.push({ raw: o.tag.raw, from: o.line, to: outline.length - 1 });
+  // The same tag can be in many places. For two tags that overlap, the place is where both are.
+  const [a = [], b] = named.filter((t) => !t.closing).map((t) => groups.filter((g) => g.raw === t.raw));
+  const places = a.flatMap((x) => (b ?? [x]).filter((y) => x.from <= y.to && y.from <= x.to).map((y) => ({ from: Math.min(x.from, y.from), to: Math.max(x.to, y.to) })));
+  const place = places.sort((x, y) => x.to - x.from - (y.to - y.from))[0];
+  return place ? shorten(outline.slice(Math.max(place.from - 1, 0), place.to + 1), outline.slice(place.to + 1, place.to + 3)) : [];
+}
+
+/** Leave out the middle of a long part. */
+const shorten = (part: Outline[], rest: Outline[]): Outline[] =>
+  (part.length > 24 ? [...part.slice(0, 10), { place: `(${part.length - 24} more)`, tags: [] }, ...part.slice(-14)] : part).concat(rest);
+
+async function checkPdf(data: Uint8Array): Promise<Checked> {
+  const names = await pdfFieldNames(data);
+  const outline = names.map((name) => ({ place: "form", tags: [new Tag("blank", new Map([["name", name]]), false, name)] }));
+  return { problems: [], outline, datasources: [], parameters: [] };
 }
 
 function describe(error: unknown): string {
@@ -100,7 +148,7 @@ class Probe extends Engine {
     const type = tag.get("type").toUpperCase();
     if (tag.name === "out" && ["PDF", "SVG"].includes(type)) report(`out tags of type ${type} are not supported`);
     if (tag.name === "import" && type === "PDF") report("importing a PDF is not supported");
-    if (tag.name === "foreach" && !["", "page"].includes(tag.get("break").toLowerCase())) report("this kind of break is made as a page break");
+    if (tag.name === "foreach" && !["", "page", "odd", "even"].includes(tag.get("break").toLowerCase())) report("this kind of break is not supported");
   }
 
   protected override async evaluate(text: string, tag: Tag, mode: Mode = "value"): Promise<Item[]> {
@@ -113,6 +161,9 @@ class Probe extends Engine {
     });
     return [];
   }
+
+  /** There is no data, so blanks stay as they are. */
+  protected override blankValue(): undefined {}
 
   /** Every variable with a path after it is taken to be a record. */
   protected override isNode(): boolean {
@@ -127,12 +178,13 @@ class Probe extends Engine {
   protected override async *choices(group: Group): AsyncGenerator<number> {
     const { tag, separators } = group;
     this.checkTag(tag);
+    if (group.inRows && tag.get("break")) this.problems.push({ message: "a page break between the rows of a table is left out", tag: tag.raw });
     if (tag.name === "switch") {
       for (const marker of separators) {
         const option = this.story.tag(marker);
         if (option.get("defaultcase").toLowerCase() !== "true") await this.evaluate(option.select, option, "condition");
       }
-    } else if (tag.name !== "link") {
+    } else if (tag.name !== "link" && tag.name !== "section") {
       await this.evaluate(tag.select, tag, tag.name === "foreach" ? "query" : "condition");
     }
     for (let i = tag.name === "switch" ? 1 : 0; i <= separators.length; i++) yield i;
@@ -151,9 +203,46 @@ class Probe extends Engine {
   }
 }
 
-function outlineOf(pkg: Package): Outline[] {
+const WHERE = "\n    found in: ";
+
+/** For a tag of which only the beginning was found: where that is, and what else could have the rest. Holds no values. */
+function whereabouts(pkg: Package, store: TagStore, raw: string): string {
+  const start = raw.split(/\.\.\.|…/)[0]!;
+  if (start === raw) return "";
+  const places = new Map<string, number>();
+  const add = (el: Element, part: string, detail: string): void => {
+    const path: string[] = [];
+    for (let e: Element | null = el; e && path.length < 4; e = parent(e)) path.unshift(e.nodeName);
+    const control = ancestor(el, "sdt");
+    const props = control && children(control).find((c) => isW(c, "sdtPr"));
+    const settings = props ? `, control with ${children(props).map((c) => `${c.localName}:${attributesOf(c).map((v) => v.length).join("+")}`).join(" ")}` : "";
+    const place = `${part.split("/").at(-1)} ${path.join("/")}${detail}${settings}`;
+    places.set(place, (places.get(place) ?? 0) + 1);
+  };
+  for (const part of pkg.names().filter((n) => n.endsWith(".xml"))) {
+    let root;
+    try {
+      root = pkg.xml(part);
+    } catch {
+      continue;
+    }
+    if (!storyParts(pkg).includes(part) && !root.toString().includes("wr:")) continue;
+    const size = (value: string): string => (value.trim().length > raw.trim().length ? " longer" : "");
+    for (const el of all(root)) {
+      for (const a of Array.from(el.attributes)) if (a.value.includes(start)) add(el, part, `@${a.name}${size(a.value)}`);
+      if (!children(el).length && el.textContent?.includes(start)) add(el, part, size(el.textContent));
+    }
+  }
+  const found = [...places].slice(0, 6).map(([place, n]) => `${n} x ${place}`).join("; ");
+  return `${WHERE}${found || "pieces of text"}; list of tags: ${store.tags.length} tags, ${store.shape || "none"}`;
+}
+
+function outlineOf(pkg: Package, unread: string[]): Outline[] {
+  const fillControls = !hasWindwardTags(pkg);
+  const store = new TagStore(pkg);
   return storyParts(pkg).flatMap((part) => {
-    const story = new Story(pkg.xml(part), part, false);
+    const story = new Story(pkg.xml(part), part, fillControls, store, false);
+    unread.push(...story.unread.map((raw) => raw + whereabouts(pkg, store, raw)));
     const name = part === pkg.main ? "body" : part.split("/").at(-1)!.replace(".xml", "");
     return allW(story.root, "p").flatMap((p) => {
       const tags: (Tag | null)[] = [];
@@ -193,6 +282,7 @@ const KNOWN = /^(select|test|value|condition|url|display|format|pattern|var|vars
 const EXPRESSIONS = /^(select|test|value|condition|url|display|graph[\w-]*select)$/;
 /** Words that number and date formats are made of. Any other word there is shown on the page, so it is left out. */
 const FORMAT_WORD = /^(category|format|type|decimals|negformat|currency|number|percentage|percent|date|time|custom|general|text|d+|m+|y+|h+|s+|am|pm|a|p|red|blue|green|black)$/i;
+const TAG_NAMES = new Set(["out", "foreach", "if", "else", "switch", "case", "set", "query", "import", "link", "bookmark", "chart"]);
 const WORDS = new Set(("and or div mod not true false null order by asc ascending desc descending as cellcolor").split(" "));
 
 /** Replaces names by n1, n2 and so on, the same name always by the same number. */
@@ -220,7 +310,7 @@ export class Mask {
     const attrs = [...tag.attrs].map(([key, value]) => {
       const shown = SETTINGS.has(key) ? (SETTING.test(value) ? value : "x")
         : key === "format" || key === "pattern" ? value.replace(/"[^"]*"/g, '"x"').replace(/\p{L}+/gu, (w) => (FORMAT_WORD.test(w) ? w : "x")).replace(/[^\s\w#,.:;%$()/\\"~[\]*-]/g, "?")
-          : ["var", "varstatus", "datasource"].includes(key) ? value && this.name(value)
+          : ["var", "varstatus", "datasource", "name", "title"].includes(key) ? value && this.name(value)
             : EXPRESSIONS.test(key) ? this.select(value) : "x";
       return ` ${KNOWN.test(key) || SETTINGS.has(key) ? key : "x"}="${shown}"`;
     });
@@ -234,12 +324,22 @@ export class Mask {
     return (value.trim().startsWith("'") ? "'" : "") + (refsIn(value).map((r) => `x\${${this.expression(r)}}`).join("") || "x");
   }
 
+  /** The quotes, signs and names of attributes of a tag that can't be read, without its values. */
+  private shape(raw: string): string {
+    return raw.slice(0, 300).replace(/[\p{L}\p{N}_-]+/gu, (word) => (/^wr$/.test(word) || TAG_NAMES.has(word.toLowerCase()) || KNOWN.test(word.toLowerCase()) ||
+      SETTINGS.has(word.toLowerCase()) || WORDS.has(word.toLowerCase()) ? word : "x")).replace(/[^\s\w'"`<>/=[\](){}$!@.,:;*&|\\#-]/g, "?");
+  }
+
   message(text: string): string {
+    if (text.startsWith(UNREAD)) {
+      const [raw = "", where] = text.slice(UNREAD.length + 2).split(WHERE);
+      return `${UNREAD}: ${this.shape(raw)}${where === undefined ? "" : WHERE + where}`;
+    }
     const tags: string[] = [];
     // Tags first, because they contain quotes themselves. Then everything between the first quote and the last goes.
     let out = text;
     for (const tag of parseTags(text)) out = out.replace(tag.raw, () => `\u0000${tags.push(this.tag(tag)) - 1}\u0000`);
-    return out.replace(/ in equation: [^]*$/, " in an equation").replace(/\$\{[^}]*\}/g, "${...}").replace(/['"][^]*['"]/, "'...'").replace(/\u0000(\d+)\u0000/g, (_, i: string) => tags[Number(i)]!);
+    return out.replace(/ in equation: [^]*$/, " in an equation").replace(/\$\{[^}]*\}/g, "${...}").replace(/(?<!\p{L})['"][^]*['"]/u, "'...'").replace(/\u0000(\d+)\u0000/g, (_, i: string) => tags[Number(i)]!);
   }
 }
 
@@ -281,6 +381,7 @@ export function maskedReport(files: CheckedFile[], version: string): string {
     for (const p of f.problems) {
       const tag = p.tag && parseTags(p.tag)[0];
       out.push(`  - ${mask.message(p.message)}${tag ? `\n    in ${mask.tag(tag)}` : ""}`);
+      if (p.layout?.length) out.push(...outlineText(p.layout, (t) => mask.tag(t)).split("\n").map((line) => `      ${line}`));
     }
   }
   out.push("", "Kinds of tags, with how often they occur:");
@@ -289,4 +390,19 @@ export function maskedReport(files: CheckedFile[], version: string): string {
     if (f.problems.length && f.outline.length) out.push("", `Layout of template ${i + 1}:`, outlineText(f.outline, (tag) => mask.tag(tag)));
   }
   return out.join("\n") + "\n";
+}
+
+/** Each different problem once, with the number of templates that have it. The most common come first. */
+export function maskedSummary(files: Checked[]): string {
+  const found = new Map<string, { count: number; layout: string }>();
+  for (const f of files) {
+    const inThis = new Map(f.problems.map((p) => {
+      const mask = new Mask();
+      const tag = p.tag && parseTags(p.tag)[0];
+      const text = `${mask.message(p.message)}${tag ? `\n      in ${mask.tag(tag)}` : ""}`;
+      return [text, p.layout?.length ? outlineText(p.layout, (t) => mask.tag(t)).split("\n").map((l) => `\n      ${l}`).join("") : ""];
+    }));
+    for (const [text, layout] of inThis) found.set(text, { count: (found.get(text)?.count ?? 0) + 1, layout: found.get(text)?.layout || layout });
+  }
+  return [...found].sort((a, b) => b[1].count - a[1].count).map(([text, { count, layout }]) => `${String(count).padStart(4)}  ${text}${layout}`).join("\n");
 }

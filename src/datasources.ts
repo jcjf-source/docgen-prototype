@@ -13,9 +13,12 @@ export type SourceKind = "xml" | "json" | "sql";
 
 export interface Source {
   readonly kind: SourceKind;
-  query(select: string, resolve: Resolve): Promise<Item[]>;
+  /** current: the record that the tag is in, for relative paths such as ./name. */
+  query(select: string, resolve: Resolve, current?: Item): Promise<Item[]>;
   /** Evaluate a path relative to an item that query() returned. */
   child(item: Item, path: string, resolve: Resolve): Promise<Item[]>;
+  /** All the data, for finding values by name. SQL has none, because it needs a select. */
+  readonly root?: Item;
   close?(): Promise<void>;
 }
 
@@ -65,7 +68,12 @@ export async function checkQuery(select: string): Promise<void> {
   const { path } = splitOrderBy(select.trim());
   if (/^(select|with|exec|execute|call)\s/i.test(path)) return;
   if (/^\$(\.|\[|$)/.test(path)) return void new JsonPath(await inline(path, async () => [1], () => "'x'"));
-  const text = await inline(path, async () => ["x"], xpathQuote);
+  checkXPath(path);
+}
+
+/** Any ${variable} is taken to have a value. */
+function checkXPath(path: string): void {
+  const text = path.replace(REF, (_, _ref, at: number) => (openQuote(path.slice(0, at)) ? "x" : "$v"));
   for (const m of text.replace(/'[^']*'|"[^"]*"/g, "''").matchAll(/([\w-]+)\s*\(/g)) {
     if (!XPATH_FUNCTIONS.has(m[1]!)) throw new DocgenError(`XPath function ${m[1]} is not supported`);
   }
@@ -74,6 +82,22 @@ export async function checkQuery(select: string): Promise<void> {
   } catch (error) {
     throw new DocgenError("this XPath can't be read", { cause: error });
   }
+}
+
+/**
+ * Whether a condition that isn't an equation is an XPath, such as "string-length(/a/b) = 1 and /a/c". Every path has to
+ * start at the root or at a variable: a lone name is more likely a mistake, and as an XPath it would silently find nothing.
+ */
+export function isXPath(select: string): boolean {
+  try {
+    checkXPath(select);
+  } catch {
+    return false;
+  }
+  let outside = select.replace(REF, "$v").replace(/'[^']*'|"[^"]*"/g, "''");
+  for (let before = ""; before !== outside;) [before, outside] = [outside, outside.replace(/\[[^[\]]*\]/g, "")];
+  const names = outside.matchAll(/(\/\s*|::\s*|@\s*|\$)?([\p{L}_][\p{L}\p{N}_.:-]*)(\s*\(|::)?/gu);
+  return [...names].every(([, start, name, call]) => start || call || /^(and|or|div|mod)$/.test(name!));
 }
 
 /** The plain value of an element, JSON value or row. */
@@ -127,15 +151,21 @@ function openQuote(text: string): string | null {
 }
 
 /** Put ${var} values into an XPath or JsonPath, quoted unless they are already inside quotes. */
-function inline(select: string, resolve: Resolve, quote: (text: string) => string): Promise<string> {
+function inline(
+  select: string, resolve: Resolve, quote: (text: string) => string, bind?: (items: Item[]) => string,
+): Promise<string> {
   return replaceRefs(select, async (ref, at, length) => {
-    const value = scalar((await resolve(ref))[0]);
+    const items = await resolve(ref);
+    const value = scalar(items[0]);
     const quoted = openQuote(select.slice(0, at));
     if (quoted) {
       const text = toText(value);
       if (text.includes(quoted)) throw new DocgenError(`the value of \${${ref}} contains a quote and can't be used inside quotes`);
       return text;
     }
+    // In ${order}[total > 5], ${order}/item and not(${order.item}) the records themselves are needed, not their text.
+    const isNodes = /^\s*[[/]/.test(select.slice(at + length)) || /\b(count|sum|name|local-name|namespace-uri|not|boolean)\(\s*$/.test(select.slice(0, at));
+    if (bind && isNodes) return bind(items);
     const isIndex = /\[\s*$/.test(select.slice(0, at)) && /^\s*\]/.test(select.slice(at + length));
     const number = toNumber(value);
     return (isIndex || typeof value === "number") && number !== null ? toText(number) : quote(toText(value));
@@ -152,7 +182,7 @@ function xpathQuote(text: string): string {
 
 export class XmlSource implements Source {
   readonly kind = "xml";
-  private readonly root: Element;
+  readonly root: Element;
   private readonly namespaces: Record<string, string> = {};
 
   constructor(data: Uint8Array | string) {
@@ -172,10 +202,17 @@ export class XmlSource implements Source {
 
   private async run(node: unknown, select: string, resolve: Resolve): Promise<Item[]> {
     const { path, keys } = splitOrderBy(select.trim());
-    const text = await inline(path, resolve, xpathQuote);
+    const variables: Record<string, never> = {};
+    const bind = (items: Item[]): string => {
+      const name = `docgen${Object.keys(variables).length}`;
+      // Attributes were turned into plain strings, so they become text nodes again.
+      variables[name] = items.map((item) => (isElement(item) ? item : this.root.ownerDocument!.createTextNode(toText(scalar(item))))) as never;
+      return `$${name}`;
+    };
+    const text = await inline(path, resolve, xpathQuote, bind);
     let found: Item[];
     try {
-      const result = xpath.parse(text).evaluate({ node: node as never, namespaces: this.namespaces });
+      const result = xpath.parse(text).evaluate({ node: node as never, namespaces: this.namespaces, variables });
       if (result instanceof XPATH.XNodeSet) {
         // Attributes and text nodes become plain strings.
         found = result.toArray().map((n) => (n.nodeType === 1 || n.nodeType === 9 ? n : (n.nodeValue ?? "")));
@@ -188,8 +225,9 @@ export class XmlSource implements Source {
     return keys.length ? sortItems(this, found, keys, resolve) : found;
   }
 
-  query(select: string, resolve: Resolve): Promise<Item[]> {
-    return this.run(this.root.ownerDocument, select, resolve);
+  query(select: string, resolve: Resolve, current?: Item): Promise<Item[]> {
+    const inside = isElement(current) && current.ownerDocument === this.root.ownerDocument;
+    return this.run(inside ? current : this.root.ownerDocument, select, resolve);
   }
 
   async child(item: Item, path: string, resolve: Resolve): Promise<Item[]> {
@@ -324,7 +362,7 @@ export class JsonPath {
 
 export class JsonSource implements Source {
   readonly kind = "json";
-  private readonly root: unknown;
+  readonly root: Item;
 
   constructor(data: Uint8Array | string) {
     try {

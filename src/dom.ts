@@ -154,3 +154,5 @@ export function setText(t: Element, text: string): void {
 export function cleanText(text: string): string {
   return text.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]/g, "").toWellFormed();
 }
+
+export const attributesOf = (el: Element): string[] => Array.from(el.attributes).map((a) => a.value);
