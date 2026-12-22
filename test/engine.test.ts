@@ -75,6 +75,23 @@ test("loop around a table repeats the table", async () => {
   assert.deepEqual(made.filter((b) => b.length), [[["Ann"]], [["Bob"]]]);
 });
 
+test("nested tags that open or close together in a table cell, with their partners outside it", async () => {
+  const IF = "<wr:if select='${o.item}'>";
+  let t = template([[LOOP], [IF], { rows: [[[WHO, "</wr:if>", END]]] }, "end"]);
+  assert.deepEqual(lines(await render(t, { xml: XML })).filter((b) => b.length), [[["Ann"]], "end"]);
+  t = template([{ rows: [[[LOOP, IF, WHO]]] }, ["</wr:if>", END], "end"]);
+  assert.deepEqual(lines(await render(t, { xml: XML })).filter((b) => b.length), [[["Ann"]], "end"]);
+  t = template([[LOOP, IF], { rows: [[[WHO, "<wr:else/>"], ["none", "</wr:if>", END]]] }]);
+  assert.doesNotMatch(JSON.stringify(lines(await render(t, { xml: XML }))), /wr:/);
+});
+
+test("pairs that overlap in a table are reported", async () => {
+  const across = template([["<wr:if select='1'>"], { rows: [[["</wr:if>", LOOP, WHO]]] }, [END]]);
+  await assert.rejects(render(across, { xml: XML }), /overlap/);
+  const rows: Parts[][] = [[[LOOP], [END, "<wr:if select='1'>"]], ["", ["x", "</wr:if>"]]];
+  await assert.rejects(render(template([{ rows }]), { xml: XML }), /has its close tag in a table row/);
+});
+
 test("loop options", async () => {
   let t = template([["<wr:forEach select='/shop/order' var='o' varStatus='s' begin='1'>", "<wr:out select='${s.index}/${s.count}/${s.last}'/>", END]]);
   assert.deepEqual(lines(await render(t, { xml: XML })), ["1/1/true"]);

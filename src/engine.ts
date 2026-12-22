@@ -688,7 +688,12 @@ export class Engine {
         continue;
       }
       const region = [row];
-      while (!markersIn(region.at(-1)!).some((m) => markerId(m) === markerId(group.close))) region.push(pending.shift()!);
+      while (!markersIn(region.at(-1)!).some((m) => markerId(m) === markerId(group.close))) {
+        const following = pending.shift();
+        // The close tag is in a row that an enclosing tag handles separately.
+        if (!following) throw new DocgenError(`${group.tag.raw} has its close tag in a table row that other tags repeat or remove separately`);
+        region.push(following);
+      }
       if (region.length === 1) {
         out.push(...(await this.oneRow(row, group)));
       } else {
@@ -948,7 +953,9 @@ function cutSegments(group: Group, rest: Element, following: Element[]): { segme
     const hit = isW(block, "p") ? nodes.findIndex((n) => isMarker(n) && ends.has(markerId(n))) : -1;
     segments.at(-1)!.push(block);
     if (hit < 0) {
-      block = following.shift()!;
+      const upcoming = following.shift();
+      if (!upcoming) throw new DocgenError(`${group.tag.raw} has its close tag in a place that can't be combined with the tags around it`);
+      block = upcoming;
       continue;
     }
     const tail = paragraphLike(block, nodes.slice(hit + 1));

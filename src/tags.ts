@@ -10,7 +10,7 @@
 import { decodeXML } from "entities";
 
 import {
-  after, all, allW, ancestor, append, before, child, children, copy, firstW, getW, is, isW, makeW, MC, parent, remove,
+  after, all, allW, ancestor, append, before, child, children, copy, firstW, getW, is, isW, makeW, MC, next, parent, previous, remove,
   setText, WP, type Element,
 } from "./dom.ts";
 import { DocgenError } from "./errors.ts";
@@ -91,6 +91,10 @@ export class Story {
   readonly part: string;
   readonly tags = new Map<string, Tag>();
   private readonly groups: Group[] = [];
+  /** Where each marker was in the template. */
+  private readonly order = new Map<Element, number>();
+  /** Markers, or the paragraphs made for them, that were moved out of an element: that element and the marker. */
+  private readonly moved = new Map<Element, { from: Element; marker: Element }>();
 
   constructor(root: Element, part: string) {
     this.root = root;
@@ -101,8 +105,10 @@ export class Story {
     for (const p of allW(root, "p")) this.plainText(p);
     this.drawings();
     this.unwrap();
+    markersIn(this.root).forEach((m, i) => this.order.set(m, i));
     this.pair();
     for (const group of this.groups) this.place(group);
+    this.checkNesting();
   }
 
   tag(marker: Element): Tag {
@@ -303,7 +309,7 @@ export class Story {
     } else if (isBlock(common)) {
       for (const m of markers) this.lift(m, common, m === group.close);
     } else {
-      for (const m of markers) moveOut(m, childOf(common, m), m === group.close);
+      for (const m of markers) this.moveOut(m, childOf(common, m), m === group.close);
     }
   }
 
@@ -311,20 +317,49 @@ export class Story {
   private lift(marker: Element, block: Element, isClose: boolean): void {
     const holder = childOf(block, marker);
     if (isW(holder, "p")) {
-      moveOut(marker, childOf(holder, marker), isClose);
+      this.moveOut(marker, childOf(holder, marker), isClose);
     } else {
       const p = makeW(holder, "p");
-      if (isClose) after(holder, p);
-      else before(holder, p);
+      this.putBeside(holder, p, marker, isClose);
       append(p, marker);
+    }
+  }
+
+  private moveOut(marker: Element, wrapper: Element, isClose: boolean): void {
+    if (wrapper !== marker) this.putBeside(wrapper, marker, marker, isClose);
+  }
+
+  /** Put el before or after from. Markers that were moved out of the same element keep their order. */
+  private putBeside(from: Element, el: Element, marker: Element, isAfter: boolean): void {
+    const precedes = (other: Element): boolean => {
+      const moved = this.moved.get(other);
+      return moved?.from === from && (this.order.get(moved.marker)! < this.order.get(marker)!) === isAfter;
+    };
+    const step = isAfter ? next : previous;
+    let at = from;
+    for (let n = step(at); n && precedes(n); n = step(at)) at = n;
+    if (isAfter) after(at, el);
+    else before(at, el);
+    this.moved.set(el, { from, marker });
+  }
+
+  /** Report pairs that overlap, for example when one closes and another opens in the same cell of a table. */
+  private checkNesting(): void {
+    const open: Group[] = [];
+    for (const marker of markersIn(this.root)) {
+      const { group } = this.tag(marker);
+      if (!group) continue;
+      if (marker === group.open) open.push(group);
+      else if (open.at(-1) !== group) throw overlap(open.at(-1)?.tag ?? group.tag, group.tag);
+      else if (marker === group.close) open.pop();
     }
   }
 }
 
-function moveOut(marker: Element, wrapper: Element, isClose: boolean): void {
-  if (wrapper === marker) return;
-  if (isClose) after(wrapper, marker);
-  else before(wrapper, marker);
+/** The error for two pairs of tags that can't be processed one inside the other. */
+export function overlap(a: Tag, b: Tag): DocgenError {
+  return new DocgenError(`${a.raw} and ${b.raw} overlap: one begins or ends in a table row or cell that the other only partly covers. ` +
+    "Move the opening and closing tags of each into the same row, or both outside the table");
 }
 
 const isBlock = (el: Element | null): boolean => BLOCKS.some((n) => isW(el, n));
