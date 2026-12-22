@@ -79,6 +79,10 @@ The server has **no login**, so it listens only on this computer unless you pass
 (`--files FOLDER`) and connecting to databases (`--allow-sql`) are off until you turn them on. Addresses such as
 `https:` or S3 are not read; send the template and data in the request.
 
+The server logs one line when a document arrives and one when it is done or has failed, with the reason, and it logs
+warnings and refused requests. `--verbose` logs every request. Templates, data and connection strings are not logged,
+but the message of an error or warning can quote a field name or a value. In Docker, read the log with `docker logs`.
+
 ## Templates without Windward tags
 
 Blanks are filled with the data or parameter that has the same name:

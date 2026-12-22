@@ -8,7 +8,8 @@ import { makeServer } from "../src/index.ts";
 import { lines, template } from "./helpers.ts";
 
 const b64 = (data: string | Uint8Array): string => Buffer.from(data as Uint8Array).toString("base64");
-const server = makeServer({ maxBody: 200_000 });
+const logged: string[] = [];
+const server = makeServer({ maxBody: 200_000, log: (line) => logged.push(line) });
 let base = "";
 before(async () => {
   server.listen(0, "127.0.0.1");
@@ -103,6 +104,23 @@ for (const [name, change, message] of errors) {
     assert.match(((await (await get(`/document/${guid}`)).json()) as { Message: string }).Message, message);
   });
 }
+
+test("the log follows each job and holds no data", async () => {
+  const good = await start("document");
+  await wait("document", good);
+  const bad = await start("document", { OutputFormat: "x\nlsx" });
+  await wait("document", bad);
+  await get(`/document/${bad}`);
+  await get("/document/nope");
+  const of = (id: string) => logged.filter((line) => line.includes(id));
+  assert.equal(of(good).length, 2);
+  assert.match(of(good)[0]!, /received: docx, \d+ KB, 1 data source$/);
+  assert.match(of(good)[1]!, /done in [\d.]+ s.*: \d+ KB$/);
+  assert.equal(of(bad).length, 2);
+  assert.match(of(bad)[1]!, /failed in .*not supported/);
+  assert.match(of("nope")[0]!, /^refused GET \/v2\/document\/nope: there is no document/);
+  assert.ok(!logged.some((line) => line.includes("hello") || line.includes("\n")));
+});
 
 test("bad requests", async () => {
   assert.equal((await get("/document", { method: "POST", body: "{" })).status, 500);

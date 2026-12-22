@@ -34,6 +34,7 @@ docgen serve [options]                        run the web API
       --port NUMBER       default: 8080
       --files FOLDER      folder that requests and import tags may read (default: none)
       --allow-sql         let requests connect to databases
+      --verbose           log every request, not only documents and errors
 `;
 
 function pair(text: string): [string, string] {
@@ -138,14 +139,16 @@ function serve(args: string[]): void {
     options: {
       host: { type: "string", default: "127.0.0.1" }, port: { type: "string", default: "8080" },
       files: { type: "string" }, "allow-sql": { type: "boolean", default: false },
+      verbose: { type: "boolean", default: false },
     },
   });
-  const server = makeServer({ files: values.files, allowSql: values["allow-sql"] });
+  const log = (line: string): void => console.log(`${new Date().toISOString()} ${line}`);
+  const server = makeServer({ files: values.files, allowSql: values["allow-sql"], log, logRequests: values.verbose });
   server.on("error", (error) => {
     console.error(`error: ${error.message}`);
     process.exit(1);
   });
-  server.listen(Number(values.port), values.host, () => console.log(`listening on http://${values.host}:${values.port}/v2/`));
+  server.listen(Number(values.port), values.host, () => log(`docgen ${VERSION} listening on http://${values.host}:${values.port}/v2/`));
   // As the first process in a container, Node would otherwise ignore 'docker stop'.
   for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(0));
 }
