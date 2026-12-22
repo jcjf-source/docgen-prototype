@@ -179,7 +179,7 @@ export function makeServer(options: ServerOptions = {}): Server {
       if (!body) return refuse(413, "the request is too large");
       let request: TemplateRequest;
       try {
-        const parsed: unknown = (req.headers["content-type"] ?? "").includes("xml") ? fromXml(parseXml(body)) : JSON.parse(body.toString("utf8"));
+        const parsed: unknown = (req.headers["content-type"] ?? "").includes("xml") ? fromXml(parseXml(body)) : JSON.parse(body.toString("utf8").replace(/^\ufeff/, "")); // .NET clients can start with a byte order mark
         if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) throw new Error("it must be a Template object");
         request = parsed;
       } catch (error) {

@@ -1,6 +1,6 @@
 {
   "name": "docgen-prototype",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Word-template document generation that reads Windward-style templates and data",
   "private": true,
   "type": "module",

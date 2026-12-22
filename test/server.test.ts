@@ -55,6 +55,12 @@ test("document life cycle", async () => {
   assert.equal((await get(`/document/${guid}`)).status, 404);
 });
 
+test("a request that starts with a byte order mark, as Windward's .NET client sends", async () => {
+  const answer = await get("/document", { method: "POST", body: "\ufeff" + JSON.stringify(request), headers: { "Content-Type": "application/json" } });
+  assert.equal(answer.status, 202);
+  assert.equal(await wait("document", ((await answer.json()) as { Guid: string }).Guid), 302);
+});
+
 const noOffice = spawnSync("soffice", ["--version"]).error ? "needs LibreOffice" : false;
 test("PDF output", { skip: noOffice }, async () => {
   const guid = await start("document", { OutputFormat: "pdf" });
