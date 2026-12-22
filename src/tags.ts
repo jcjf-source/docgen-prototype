@@ -17,6 +17,7 @@ import {
 } from "./dom.ts";
 import { controlTag, FIELD, fieldTag, mayHaveBlanks, placeholders } from "./blanks.ts";
 import { DocgenError } from "./errors.ts";
+import type { TagStore } from "./tagstore.ts";
 
 const MARKER_NS = "urn:docgen:marker";
 /** On a drawing's properties: the number of the tag it carries. */
@@ -92,9 +93,9 @@ export interface FoundTag {
 }
 
 /** The tags in a text, and the text of those that can't be read. */
-export function findTags(text: string): { found: FoundTag[]; unread: string[] } {
+export function findTags(text: string): { found: FoundTag[]; unread: { index: number; text: string }[] } {
   const found: FoundTag[] = [];
-  const unread: string[] = [];
+  const unread: { index: number; text: string }[] = [];
   const plain = straighten(text);
   let done = 0;
   for (const { index } of plain.matchAll(/<\/?wr:\w/g)) {
@@ -105,7 +106,7 @@ export function findTags(text: string): { found: FoundTag[]; unread: string[] } 
     const strict = m && { end: TAG.lastIndex, closing: Boolean(m[1]), name: m[2]!, attrs: [...m[3]!.matchAll(ATTR)].map((a): [string, string] => [a[1]!, unescaped(a)]) };
     const read = strict ?? readLoosely(plain, index);
     if (!read) {
-      unread.push(plain.slice(index, index + 500));
+      unread.push({ index, text: plain.slice(index, index + 500) });
       continue;
     }
     done = read.end;
@@ -162,6 +163,7 @@ const unescapeField = (text: string): string => text.replace(/\\([\\"])/g, "$1")
 export class Story {
   readonly root: Element;
   readonly part: string;
+  private readonly store: TagStore | null;
   readonly tags = new Map<string, Tag>();
   /** What was in the document before a blank became a marker, by the number of its tag. */
   readonly originals = new Map<string, Element[]>();
@@ -180,8 +182,9 @@ export class Story {
    * fillControls: treat content controls that have a name, but no <wr:...> tag, as blanks.
    * Without pair, tags are only found, not matched up, so a template with mistakes can be looked at too.
    */
-  constructor(root: Element, part: string, fillControls: boolean, pair = true) {
+  constructor(root: Element, part: string, fillControls: boolean, store: TagStore | null = null, pair = true) {
     this.root = root;
+    this.store = store;
     this.part = part;
     this.dropFallbacks();
     this.fields();
@@ -206,9 +209,21 @@ export class Story {
   // ---- finding tags
 
   private read(text: string): Tag[] {
+    return this.complete(text).found.map((f) => f.tag);
+  }
+
+  /** The tags in a text. One of which only the beginning is there is looked up. */
+  private complete(text: string): { found: FoundTag[] } {
     const { found, unread } = findTags(text);
-    this.unread.push(...unread);
-    return found.map((f) => f.tag);
+    for (const { index, text: raw } of unread) {
+      const end = /\.\.\.|…/.exec(raw);
+      const shown = end ? raw.slice(0, end.index + end[0].length) : raw;
+      const whole = end && this.store?.find([], shown);
+      const tag = whole ? parseTags(whole)[0] : undefined;
+      if (tag) found.push({ index, length: shown.length, tag });
+      else this.unread.push(raw);
+    }
+    return { found };
   }
 
   private marker(tag: Tag, format?: Element | null): Element {
@@ -300,7 +315,9 @@ export class Story {
       const props = child(control, "sdtPr");
       if (!props || !control.parentNode) continue;
       const values = children(props).filter((el) => isW(el, "tag") || isW(el, "alias")).map((el) => getW(el, "val"));
-      const tags = values.map((v) => this.read(v)).find((t) => t.length);
+      const id = child(props, "id");
+      const whole = this.store?.find([...values, ...(id ? [getW(id, "val")] : [])], values.find((v) => v.includes("<wr:")) ?? "");
+      const tags = [...values, whole ?? ""].map(parseTags).find((t) => t.length) ?? this.controlTags(control, values);
       if (!tags) {
         const blank = fillControls && controlTag(control);
         if (blank) {
@@ -326,6 +343,17 @@ export class Story {
     }
   }
 
+  /** Tags in the text that a control shows. A control that seems to hold a tag which can't be read is reported. */
+  private controlTags(control: Element, values: string[]): Tag[] | undefined {
+    const shortened = values.find((v) => v.includes("<wr:"));
+    if (!shortened) return undefined;
+    const shown = child(control, "sdtContent")?.textContent ?? "";
+    const tags = parseTags(shown);
+    if (tags.length === 1 && shown.trim() === tags[0]!.raw) return tags;
+    if (!shown.includes("<wr:")) this.unread.push(shortened); // otherwise its text is read later
+    return undefined;
+  }
+
   private plainText(p: Element): void {
     const texts = (): Element[] => allW(p, "t").filter((t) => ancestor(t, "p") === p);
     const text = texts().map((t) => t.textContent).join("");
@@ -333,8 +361,7 @@ export class Story {
     for (const run of allW(p, "r")) if (ancestor(run, "p") === p) splitRun(run);
     const nodes = texts();
     const whole = straighten(nodes.map((t) => t.textContent).join(""));
-    const { found, unread } = findTags(whole);
-    this.unread.push(...unread);
+    const { found } = this.complete(whole);
     let rest = whole;
     for (const { index, length } of found) rest = rest.slice(0, index) + " ".repeat(length) + rest.slice(index + length);
     const others = placeholders(rest);

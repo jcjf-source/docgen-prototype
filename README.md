@@ -139,6 +139,8 @@ templates, or are a best guess. Check them first if output differs:
 - In a loop, a relative path such as `./name` starts at the record of the innermost loop.
 - An `if` that covers only a part of a table or a row decides about that part. A row it leaves without any content is
   removed, unless the tag has `deleteRow='false'`. A `forEach` that covers a part of a row repeats the whole row.
+- A tag of which the document has only the beginning, ending in `...`, is taken from the list of tags that Windward keeps in
+  the document's variables. It is reported if it isn't there or could be one of several.
 - Quotes inside a value that should have been escaped are accepted where the end of the value is clear. A tag that can't be
   read stays in the document and is reported.
 - Dates and numbers are formatted as US English.

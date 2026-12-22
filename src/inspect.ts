@@ -1,4 +1,5 @@
 /** Describe a template without running it: its data sources, variables and tags. */
+import { TagStore } from "./tagstore.ts";
 import { refsIn } from "./datasources.ts";
 import { DocgenError } from "./errors.ts";
 import { all, parseXml, serializeXml, type Element } from "./dom.ts";
@@ -10,7 +11,7 @@ function templateTags(template: Uint8Array): Tag[] {
   const pkg = new Package(template);
   const fillControls = !hasWindwardTags(pkg);
   return storyParts(pkg).flatMap((part) => {
-    const story = new Story(pkg.xml(part), part, fillControls);
+    const story = new Story(pkg.xml(part), part, fillControls, new TagStore(pkg));
     return all(story.root).flatMap((el) => {
       const id = el.getAttribute(DRAWING_TAG) ?? (isMarker(el) ? markerId(el) : "");
       return story.tags.get(id) ?? [];

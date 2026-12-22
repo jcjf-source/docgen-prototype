@@ -3,12 +3,13 @@
  * wrong or not supported. Nothing is written into the templates.
  */
 import { checkQuery, refsIn, type Item, type Source } from "./datasources.ts";
-import { all, allW, ancestor, children, isW, parent, type Element } from "./dom.ts";
+import { all, allW, ancestor, attributesOf, children, isW, parent, type Element } from "./dom.ts";
 import { Engine, type Mode } from "./engine.ts";
 import { DocgenError, errorMessage } from "./errors.ts";
 import { Formula } from "./formula.ts";
 import { hasWindwardTags, Package, storyParts } from "./package.ts";
 import { isPdf, pdfFieldNames } from "./pdf.ts";
+import { TagStore } from "./tagstore.ts";
 import { DRAWING_TAG, hasContent, isMarker, isPaired, markerId, parseTags, Story, Tag, UNREAD, type Group } from "./tags.ts";
 
 export interface Problem {
@@ -202,11 +203,46 @@ class Probe extends Engine {
   }
 }
 
+const WHERE = "\n    found in: ";
+
+/** For a tag of which only the beginning was found: where that is, and what else could have the rest. Holds no values. */
+function whereabouts(pkg: Package, store: TagStore, raw: string): string {
+  const start = raw.split(/\.\.\.|…/)[0]!;
+  if (start === raw) return "";
+  const places = new Map<string, number>();
+  const add = (el: Element, part: string, detail: string): void => {
+    const path: string[] = [];
+    for (let e: Element | null = el; e && path.length < 4; e = parent(e)) path.unshift(e.nodeName);
+    const control = ancestor(el, "sdt");
+    const props = control && children(control).find((c) => isW(c, "sdtPr"));
+    const settings = props ? `, control with ${children(props).map((c) => `${c.localName}:${attributesOf(c).map((v) => v.length).join("+")}`).join(" ")}` : "";
+    const place = `${part.split("/").at(-1)} ${path.join("/")}${detail}${settings}`;
+    places.set(place, (places.get(place) ?? 0) + 1);
+  };
+  for (const part of pkg.names().filter((n) => n.endsWith(".xml"))) {
+    let root;
+    try {
+      root = pkg.xml(part);
+    } catch {
+      continue;
+    }
+    if (!storyParts(pkg).includes(part) && !root.toString().includes("wr:")) continue;
+    const size = (value: string): string => (value.trim().length > raw.trim().length ? " longer" : "");
+    for (const el of all(root)) {
+      for (const a of Array.from(el.attributes)) if (a.value.includes(start)) add(el, part, `@${a.name}${size(a.value)}`);
+      if (!children(el).length && el.textContent?.includes(start)) add(el, part, size(el.textContent));
+    }
+  }
+  const found = [...places].slice(0, 6).map(([place, n]) => `${n} x ${place}`).join("; ");
+  return `${WHERE}${found || "pieces of text"}; list of tags: ${store.tags.length} tags, ${store.shape || "none"}`;
+}
+
 function outlineOf(pkg: Package, unread: string[]): Outline[] {
   const fillControls = !hasWindwardTags(pkg);
+  const store = new TagStore(pkg);
   return storyParts(pkg).flatMap((part) => {
-    const story = new Story(pkg.xml(part), part, fillControls, false);
-    unread.push(...story.unread);
+    const story = new Story(pkg.xml(part), part, fillControls, store, false);
+    unread.push(...story.unread.map((raw) => raw + whereabouts(pkg, store, raw)));
     const name = part === pkg.main ? "body" : part.split("/").at(-1)!.replace(".xml", "");
     return allW(story.root, "p").flatMap((p) => {
       const tags: (Tag | null)[] = [];
@@ -295,7 +331,10 @@ export class Mask {
   }
 
   message(text: string): string {
-    if (text.startsWith(UNREAD)) return `${UNREAD}: ${this.shape(text.slice(UNREAD.length + 2))}`;
+    if (text.startsWith(UNREAD)) {
+      const [raw = "", where] = text.slice(UNREAD.length + 2).split(WHERE);
+      return `${UNREAD}: ${this.shape(raw)}${where === undefined ? "" : WHERE + where}`;
+    }
     const tags: string[] = [];
     // Tags first, because they contain quotes themselves. Then everything between the first quote and the last goes.
     let out = text;

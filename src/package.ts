@@ -46,6 +46,10 @@ export class Package {
     this.main = main;
   }
 
+  names(): string[] {
+    return [...new Set([...this.parts.keys(), ...this.trees.keys()])];
+  }
+
   has(name: string): boolean {
     return this.parts.has(name) || this.trees.has(name);
   }

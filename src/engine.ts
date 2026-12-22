@@ -17,6 +17,7 @@ import { copyPartRels, importBlocks } from "./merge.ts";
 import { findByName, isContainer, isYes, records, type Scope } from "./names.ts";
 import { hasWindwardTags, Package, storyParts } from "./package.ts";
 import { fillPdf, isPdf } from "./pdf.ts";
+import { TagStore } from "./tagstore.ts";
 import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, Story, SYNTHETIC, tagRow, UNREAD, type Group, type Tag } from "./tags.ts";
 
 const EMU_PER_TWIP = 635;
@@ -130,7 +131,7 @@ export class Engine {
 
   private async renderStory(part: string): Promise<void> {
     const root = this.pkg.xml(part);
-    this.story = new Story(root, part, !this.windward);
+    this.story = new Story(root, part, !this.windward, this.windward ? new TagStore(this.pkg) : null);
     this.cells = [];
     this.tagCount += this.story.tags.size;
     for (const raw of this.story.unread) this.issues.push({ type: "Verify", tag: "", message: `${UNREAD}: ${raw}` });
