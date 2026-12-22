@@ -17,7 +17,7 @@ import { copyPartRels, importBlocks } from "./merge.ts";
 import { findByName, isContainer, isYes, records, type Scope } from "./names.ts";
 import { hasWindwardTags, Package, storyParts } from "./package.ts";
 import { fillPdf, isPdf } from "./pdf.ts";
-import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, PART, Story, SYNTHETIC, tagRow, type Group, type Tag } from "./tags.ts";
+import { CONTROL, DRAWING_TAG, groupMarkers, hasContent, isMarker, markerId, markersIn, OUTPUT, Story, SYNTHETIC, tagRow, UNREAD, type Group, type Tag } from "./tags.ts";
 
 const EMU_PER_TWIP = 635;
 const EMU_PER_PIXEL = 9525;
@@ -133,6 +133,7 @@ export class Engine {
     this.story = new Story(root, part, !this.windward);
     this.cells = [];
     this.tagCount += this.story.tags.size;
+    for (const raw of this.story.unread) this.issues.push({ type: "Verify", tag: "", message: `${UNREAD}: ${raw}` });
     for (const { tag, message } of this.story.problems) this.issue("Verify", message, tag);
     if (!this.story.tags.size) return;
     const isMain = part === this.pkg.main;
@@ -262,8 +263,8 @@ export class Engine {
       // The node is there but empty: true, unless the tag says notEmpty.
       return (isElement(found) && children(found).length > 0) || tag.get("notempty").toLowerCase() !== "true";
     }
-    // A query, or a path that ends in a test such as /order/paid[. = 'false'], asks only whether something was found.
-    return select.trim().startsWith("!") || (this.sourceOf(select, tag)?.kind === "xml" && endsInTest(select)) || truthy(value);
+    // A query, or a path such as /order/reply, asks only whether something was found, also when that is 'No' or 0.
+    return select.trim().startsWith("!") || (this.sourceOf(select, tag)?.kind === "xml" && isPath(select) && typeof found !== "boolean" && typeof found !== "number") || truthy(value);
   }
 
   // ---- blanks that have only a name -----------------------------------------------------------------
@@ -859,11 +860,11 @@ export class Engine {
       dropMarkers(piece, group);
       out.push(...(await this.runRows([piece])));
     }
-    const isPart = Boolean(tag.get(PART));
-    if (!chosen && tag.name !== "foreach" && (isPart || tag.get("deleterow").toLowerCase() === "false")) {
+    if (!chosen && tag.name !== "foreach") {
+      // Only the row's other cells are left. If they are empty too, the row goes, unless the tag says deleteRow='false'.
       keepSegment(row, group, -1);
       dropMarkers(row, group);
-      out.push(...(await this.runRows([row])).filter((r) => !isPart || hasContent(r) || tag.get("deleterow").toLowerCase() === "false"));
+      out.push(...(await this.runRows([row])).filter((r) => hasContent(r) || tag.get("deleterow").toLowerCase() === "false"));
     }
     return out;
   }
@@ -905,6 +906,9 @@ export class Engine {
         continue;
       }
       const places: Where[] = [];
+      const inRow = new Set(markersIn(row).map(markerId));
+      // The text in a pair that is all in this row counts by itself.
+      const isEmptyPair = (el: Element): boolean => inRow.has(markerId(this.story.tag(el).group?.close ?? el)) && this.story.tag(el).group !== null;
       let closes = false;
       let tagged = false;
       for (const el of all(row, (e) => isMarker(e) || isW(e, "r"))) {
@@ -919,7 +923,7 @@ export class Engine {
           } else {
             place = segments.push([]) - 1;
           }
-        } else if (hasContent(el) || (isMarker(el) && !this.story.tag(el).closing)) {
+        } else if (hasContent(el) || (isMarker(el) && !this.story.tag(el).closing && !isEmptyPair(el))) {
           places.push(place);
         }
       }
@@ -951,18 +955,22 @@ export class Engine {
   private splitBranches(row: Element, group: Group, segments: Element[][], start: Where, extra: Element[], back: Element[]): Where {
     let place = start;
     const things: { el: Element; place: Where }[] = [];
+    /** The branches that have a part of this row, even an empty one. */
+    const branches = new Set<number>(typeof start === "number" ? [start] : []);
     for (const el of all(row, (e) => isMarker(e) || isW(e, "r"))) {
       const id = isMarker(el) ? markerId(el) : "";
       if (id && id === markerId(group.close)) place = "after";
       else if (id && id === markerId(group.open)) place = segments.length - 1;
       else if (id && group.separators.some((m) => markerId(m) === id)) place = segments.push([]) - 1;
       else if (isMarker(el) || hasContent(el)) things.push({ el, place });
+      if (typeof place === "number") branches.add(place);
     }
-    const branches = [...new Set(things.map((t) => t.place).filter((p) => typeof p === "number"))];
     const shows = (p: Where): boolean => things.some((t) => t.place === p && (!isMarker(t.el) || !this.story.tag(t.el).group));
-    for (const branch of branches) {
+    // Text outside the group is there whichever branch is chosen.
+    const isShared = [...branches].some(shows) && (shows("before") || shows("after"));
+    for (const branch of [...branches].filter((b) => isShared || things.some((t) => t.place === b))) {
       const mine = things.filter((t) => t.place === branch).map((t) => t.el);
-      if (!shows(branch)) {
+      if (!shows(branch) && !isShared) {
         segments[branch]!.push(tagRow(mine.map(clone)));
         continue;
       }
@@ -975,7 +983,7 @@ export class Engine {
       dropMarkers(piece, group);
       segments[branch]!.push(piece);
     }
-    if (!branches.some(shows) && things.some((t) => typeof t.place !== "number")) {
+    if (![...branches].some(shows) && things.some((t) => typeof t.place !== "number")) {
       for (const t of things) if (typeof t.place === "number") remove(t.el);
       dropMarkers(row, group);
       (shows("before") ? extra : back).push(row);
@@ -987,8 +995,8 @@ export class Engine {
   private moveClosers(row: Element, close: Element, segment: Element[]): void {
     const markers = markersIn(row);
     const moved = markers.slice(0, markers.indexOf(close)).filter((m) => {
-      const { closing, group } = this.story.tag(m);
-      return closing && group?.inRows && !markers.some((o) => markerId(o) === markerId(group.open));
+      const { group } = this.story.tag(m);
+      return group?.inRows && !markers.some((o) => markerId(o) === markerId(group.open));
     });
     if (moved.length) segment.push(tagRow(moved));
   }
@@ -1153,8 +1161,8 @@ function isEquation(text: string): boolean {
   }
 }
 
-/** Whether a path ends in a test, such as [. = 'x'], and not in a position, such as [1]. */
-const endsInTest = (select: string): boolean => /\]$/.test(select.trim()) && !/\[\s*(\d+|last\(\)|\$\{[^{}]*\})\s*\]$/.test(select.trim());
+/** Whether a condition is an XPath to a node, such as /a/b, ./b or ${a}/b, and not a variable alone. */
+const isPath = (select: string): boolean => /^\s*\(*\s*(\.{0,2}\/|\$\{[^{}]*\}\s*[[/])/.test(select);
 
 /** Remove the paragraphs that held only control tags, and leave the part valid. */
 function finish(root: Element): void {

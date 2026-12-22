@@ -26,10 +26,8 @@ export const CONTROL = "docgen-control";
 export const OUTPUT = "docgen-output";
 /** On a table row: the row only carries tags and is never output. */
 export const SYNTHETIC = "docgen-synthetic";
-/** On a tag: it was split off from an 'if' that covers other rows too, and is about a part of its row only. */
-export const PART = "docgen-part";
 
-const TAG = /<(\/?)wr:(\w+)((?:\s+[\w:.-]+\s*=\s*(?:'(?:\\'|[^'])*'|"(?:\\"|[^"])*"))*)\s*(\/?)>/g;
+const TAG = /<(\/?)wr:(\w+)((?:\s+[\w:.-]+\s*=\s*(?:'(?:\\'|[^'])*'|"(?:\\"|[^"])*"))*)\s*(\/?)>/y;
 const ATTR = /([\w:.-]+)\s*=\s*(?:'((?:\\'|[^'])*)'|"((?:\\"|[^"])*)")/g;
 const PAIRED = new Set(["foreach", "if", "switch", "link", "section"]);
 const SEPARATORS: Record<string, string> = { else: "if", case: "switch", otherwise: "section" };
@@ -85,11 +83,69 @@ export const groupMarkers = (g: Group): Element[] => [g.open, ...g.separators, g
 /** Word turns straight quotes into curly ones while typing. */
 const straighten = (text: string): string => text.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\u00a0/g, " ");
 
-export function parseTags(text: string): Tag[] {
-  return [...straighten(text).matchAll(TAG)].map((m) => {
-    const attrs = new Map([...m[3]!.matchAll(ATTR)].map((a) => [a[1]!.toLowerCase(), decodeXML(a[2]?.replaceAll("\\'", "'") ?? a[3]?.replaceAll('\\"', '"') ?? "")]));
-    return new Tag(m[2]!.toLowerCase(), attrs, Boolean(m[1]), m[0]);
-  });
+export const UNREAD = "this tag can't be read, so it stays in the document";
+
+export interface FoundTag {
+  index: number;
+  length: number;
+  tag: Tag;
+}
+
+/** The tags in a text, and the text of those that can't be read. */
+export function findTags(text: string): { found: FoundTag[]; unread: string[] } {
+  const found: FoundTag[] = [];
+  const unread: string[] = [];
+  const plain = straighten(text);
+  let done = 0;
+  for (const { index } of plain.matchAll(/<\/?wr:\w/g)) {
+    if (index < done) continue; // inside the value of the tag before
+    TAG.lastIndex = index;
+    const m = TAG.exec(plain);
+    const unescaped = (a: RegExpExecArray): string => a[2]?.replaceAll("\\'", "'") ?? a[3]?.replaceAll('\\"', '"') ?? "";
+    const strict = m && { end: TAG.lastIndex, closing: Boolean(m[1]), name: m[2]!, attrs: [...m[3]!.matchAll(ATTR)].map((a): [string, string] => [a[1]!, unescaped(a)]) };
+    const read = strict ?? readLoosely(plain, index);
+    if (!read) {
+      unread.push(plain.slice(index, index + 500));
+      continue;
+    }
+    done = read.end;
+    const attrs = new Map(read.attrs.map(([name, value]) => [name.toLowerCase(), decodeXML(value)]));
+    found.push({ index, length: done - index, tag: new Tag(read.name.toLowerCase(), attrs, read.closing, plain.slice(index, done)) });
+  }
+  return { found, unread };
+}
+
+export const parseTags = (text: string): Tag[] => findTags(text).found.map((f) => f.tag);
+
+/**
+ * Read a tag whose values have quotes in them that should have been escaped, as in select='/a[b='x']' or nickname='Jo's'.
+ * A value ends at the first quote that is followed by the next attribute or the end of the tag.
+ */
+function readLoosely(text: string, index: number): { end: number; closing: boolean; name: string; attrs: [string, string][] } | null {
+  const start = /<(\/?)wr:(\w+)/y;
+  start.lastIndex = index;
+  const [, slash, name] = start.exec(text)!;
+  const attrs: [string, string][] = [];
+  const end = /\s*\/?>/y;
+  const attr = /\s*([\w:.-]+)\s*=\s*(?:(['"])|([^\s'"<>]+))/y;
+  let at = start.lastIndex;
+  for (;;) {
+    end.lastIndex = attr.lastIndex = at;
+    if (end.test(text)) return { end: end.lastIndex, closing: Boolean(slash), name: name!, attrs };
+    const m = attr.exec(text);
+    if (!m) return null;
+    at = attr.lastIndex;
+    if (!m[2]) {
+      attrs.push([m[1]!, m[3]!]);
+      continue;
+    }
+    const close = m[2] === "'" ? /'(?=\s*(?:\/?>|[\w:.-]+\s*=\s*['"]))/g : /"(?=\s*(?:\/?>|[\w:.-]+\s*=\s*['"]))/g;
+    close.lastIndex = at;
+    const last = close.exec(text);
+    if (!last || text.slice(at, last.index).includes("<wr:")) return null;
+    attrs.push([m[1]!, text.slice(at, last.index).replaceAll("\\" + m[2], m[2])]);
+    at = last.index + 1;
+  }
 }
 
 /** A complex field that is being read. */
@@ -110,6 +166,10 @@ export class Story {
   /** What was in the document before a blank became a marker, by the number of its tag. */
   readonly originals = new Map<string, Element[]>();
   readonly problems: { tag: Tag; message: string }[] = [];
+  /** Tags that can't be read, as they are written. */
+  readonly unread: string[] = [];
+  /** Other things that could be the cause when tags don't match up. */
+  private readonly other: string[] = [];
   private readonly groups: Group[] = [];
   /** Where each marker was in the template. */
   private readonly order = new Map<Element, number>();
@@ -132,9 +192,10 @@ export class Story {
     if (!pair) return;
     markersIn(this.root).forEach((m, i) => this.order.set(m, i));
     this.pair();
+    this.splitAtTables();
     for (const group of this.groups) this.place(group);
     this.checkNesting();
-    for (const split of this.groups.flatMap((group) => this.sharedRows(group))) split();
+    for (const shared of this.groups.flatMap((group) => this.sharedRows(group))) shared.split();
     for (const row of allW(this.root, "tr")) this.spill(row);
   }
 
@@ -143,6 +204,12 @@ export class Story {
   }
 
   // ---- finding tags
+
+  private read(text: string): Tag[] {
+    const { found, unread } = findTags(text);
+    this.unread.push(...unread);
+    return found.map((f) => f.tag);
+  }
 
   private marker(tag: Tag, format?: Element | null): Element {
     const el = this.root.ownerDocument!.createElementNS(MARKER_NS, "wrm:tag");
@@ -164,7 +231,7 @@ export class Story {
   private fields(): void {
     for (const simple of allW(this.root, "fldSimple")) {
       const code = getW(simple, "instr");
-      const tags = parseTags(unescapeField(code));
+      const tags = this.read(unescapeField(code));
       const blank = tags.length ? null : fieldTag(code);
       if (blank) tags.push(blank);
       if (!tags.length) continue;
@@ -189,7 +256,8 @@ export class Story {
         top.inResult = true;
       } else if (kind === "end") {
         open.pop();
-        const tags = parseTags(unescapeField(top.code));
+        const tags = this.read(unescapeField(top.code));
+        if (!tags.length && !top.code.includes("wr:") && /AUTOTEXTLIST/i.test(top.code)) this.other.push("a field without a tag");
         if (tags.length) this.replaceField(top.runs, tags, top.format);
         else this.blankField(top, open.at(-1));
       } else if (top.inResult) {
@@ -232,7 +300,7 @@ export class Story {
       const props = child(control, "sdtPr");
       if (!props || !control.parentNode) continue;
       const values = children(props).filter((el) => isW(el, "tag") || isW(el, "alias")).map((el) => getW(el, "val"));
-      const tags = values.map(parseTags).find((t) => t.length);
+      const tags = values.map((v) => this.read(v)).find((t) => t.length);
       if (!tags) {
         const blank = fillControls && controlTag(control);
         if (blank) {
@@ -265,8 +333,11 @@ export class Story {
     for (const run of allW(p, "r")) if (ancestor(run, "p") === p) splitRun(run);
     const nodes = texts();
     const whole = straighten(nodes.map((t) => t.textContent).join(""));
-    const found = [...whole.matchAll(TAG)].map((m) => ({ index: m.index, length: m[0].length, tag: parseTags(m[0])[0]! }));
-    const others = placeholders(whole.replace(TAG, (tag) => " ".repeat(tag.length)));
+    const { found, unread } = findTags(whole);
+    this.unread.push(...unread);
+    let rest = whole;
+    for (const { index, length } of found) rest = rest.slice(0, index) + " ".repeat(length) + rest.slice(index + length);
+    const others = placeholders(rest);
     for (const m of [...found, ...others].sort((a, b) => b.index - a.index)) {
       const end = m.index + m.length;
       const hit: { t: Element; at: number }[] = [];
@@ -297,7 +368,7 @@ export class Story {
   private drawings(): void {
     for (const props of all(this.root, (el) => is(el, WP, "docPr"))) {
       for (const name of ["descr", "title"]) {
-        const tag = parseTags(props.getAttribute(name) ?? "")[0];
+        const tag = this.read(props.getAttribute(name) ?? "")[0];
         if (!tag) continue;
         const id = String(this.tags.size + 1);
         this.tags.set(id, tag);
@@ -334,7 +405,7 @@ export class Story {
       const tag = this.tag(marker);
       if (tag.closing) {
         if (top?.tag.name !== tag.name) {
-          throw new DocgenError(`${tag.raw} doesn't match: expected ${top ? `${closerOf(top.tag)} for ${top.tag.raw}` : "no closing tag"}`);
+          throw new DocgenError(`${tag.raw} doesn't match: expected ${top ? `${closerOf(top.tag)} for ${top.tag.raw}` : "no closing tag"}${this.hints()}`);
         }
         open.pop();
         const group: Group = { ...top, close: marker, inRows: false };
@@ -355,6 +426,14 @@ export class Story {
     if (left) throw new DocgenError(`${left.tag.raw} has no ${closerOf(left.tag)}`);
   }
 
+  /** What else is in the document that could explain why a tag seems to be missing. */
+  private hints(): string {
+    const deleted = allW(this.root, "delInstrText").filter((t) => t.textContent!.includes("wr:")).length;
+    if (deleted) this.other.push(`${deleted} tags in tracked deletions`);
+    const seen = [...new Set(this.other)].map((o) => `${this.other.filter((x) => x === o).length} x ${o}`);
+    return seen.length ? ` (also found: ${seen.join(", ")})` : "";
+  }
+
   /** In '[:if][:forEach]' with nothing between them, the order of the two makes no difference, so either is accepted. */
   private sortClosers(marker: Element, expected: string): void {
     if (this.tag(marker).name === expected) return;
@@ -366,6 +445,93 @@ export class Story {
       marker.setAttribute("id", b);
       other.setAttribute("id", a);
       return;
+    }
+  }
+
+  /**
+   * An 'if' can begin before a table and end between its rows, or begin between rows and end after the table. The rest of
+   * the table isn't its business, so it becomes two: one for the rows and one for what is outside the table.
+   */
+  private splitAtTables(): void {
+    /** Paragraphs that were put beside a table, with the place in the template of the tag they are for. */
+    const placed = new Map<Element, { table: Element; order: number }>();
+    const beside = (table: Element, isAfter: boolean, order: number, markers: Element[]): void => {
+      const p = makeW(table, "p");
+      p.setAttribute(CONTROL, "1");
+      append(p, ...markers);
+      const step = isAfter ? next : previous;
+      let at = table;
+      for (let n = step(at); n && placed.get(n)?.table === table && placed.get(n)!.order < order === isAfter; n = step(at)) at = n;
+      if (isAfter) after(at, p);
+      else before(at, p);
+      placed.set(p, { table, order });
+    };
+    const twin = (m: Element): Element => {
+      const made = this.marker(this.tag(m));
+      this.order.set(made, this.order.get(m)!);
+      return made;
+    };
+    const replace = (i: number, ...parts: Group[]): void => {
+      parts.forEach((part) => this.retag(part));
+      this.groups.splice(i, 1, ...parts);
+    };
+    // First '[if] a [else] b [:if]' becomes '[if] a [:if][if][else] b [:if]' where a table has only some of the three.
+    for (let i = 0; i < this.groups.length; i++) {
+      const group = this.groups[i]!;
+      const [middle] = group.separators;
+      if (group.tag.name !== "if" || !middle || ![group.open, group.close].some((m) => tableAround(m, middle) || tableAround(middle, m))) continue;
+      const [close, open] = [twin(group.close), twin(group.open)];
+      this.order.set(close, this.order.get(middle)! - 0.2);
+      this.order.set(open, this.order.get(middle)! - 0.1);
+      before(middle, close, open);
+      replace(i, { ...group, separators: [], close }, { ...group, open });
+      i += 1;
+    }
+    const isBefore = (a: Element, b: Element): boolean => this.order.get(a)! < this.order.get(b)!;
+    for (let i = 0; i < this.groups.length; i++) {
+      const group = this.groups[i]!;
+      const closing = tableAround(group.close, group.open);
+      const table = closing ?? tableAround(group.open, group.close);
+      if (!table) continue;
+      const marker = closing ? group.close : group.open;
+      const order = this.order.get(marker)!;
+      const things = all(table, (el) => el === marker || (isMarker(el) && !this.tag(el).group) || (isW(el, "r") && hasContent(el)));
+      const at = things.indexOf(marker);
+      if (at === 0 || at === things.length - 1) {
+        beside(table, at === things.length - 1, order, closing ? [marker] : [marker, ...(group.tag.name === "if" ? group.separators : [])]);
+        i -= 1; // it can be inside another table still
+        continue;
+      }
+      // Other pairs are about the whole table; place() does that. So is an 'if' around the beginning or end of one.
+      const inside = new Set(markersIn(table));
+      const isStuck = (g: Group): boolean => g.tag.name !== "if" && inside.has(g.open) !== inside.has(g.close) && isBefore(group.open, g.open) && isBefore(g.close, group.close);
+      if (group.tag.name !== "if" || this.groups.some(isStuck)) continue;
+
+      const [open, close] = [twin(group.open), twin(group.close)];
+      const again = group.separators.map((m) => twin(m));
+      const ps = allW(table, "tc").filter((c) => ancestor(c, "tbl") === table).flatMap(children).filter((c) => isW(c, "p"));
+      if (closing) {
+        beside(table, false, order, [close]);
+        const start = children(ps[0]!).find((c) => !isW(c, "pPr")) ?? null;
+        for (const m of [open, ...again]) ps[0]!.insertBefore(m, start);
+      } else {
+        append(ps.at(-1)!, close);
+        beside(table, true, order, [open, ...again]);
+      }
+      replace(i, { ...group, close }, { ...group, open, separators: again });
+      i -= 1; // the parts can cross other tables
+    }
+    markersIn(this.root).forEach((m, i) => this.order.set(m, i));
+  }
+
+  /** Give the markers of a group tags of their own, that know the group. */
+  private retag(group: Group): void {
+    for (const m of groupMarkers(group)) {
+      const { name, attrs, closing, raw } = this.tag(m);
+      const tag = new Tag(name, new Map(attrs), closing, raw);
+      tag.group = group;
+      this.tags.set(markerId(m), tag);
+      if (m === group.open) group.tag = tag;
     }
   }
 
@@ -431,10 +597,10 @@ export class Story {
 
   /**
    * In a row such as 'text [:if] | [forEach] text', where the 'if' began and the 'forEach' ends in other rows, each would
-   * claim the row. An 'if' can be asked twice, so it becomes two: one for its other rows and one for its part of this row.
+   * claim the row. The same goes for text that is not in the 'if'. An 'if' can be asked twice, so it becomes two: one for its other rows and one for its part of this row.
    * Returns what to do, because the other tag may have to be split as well.
    */
-  private sharedRows(group: Group): (() => void)[] {
+  private sharedRows(group: Group): { row: Element; split: () => void }[] {
     if (!group.inRows || group.tag.name !== "if") return [];
     const [first, last] = [rowOf(group.open), rowOf(group.close)];
     if (first === last || parent(first) !== parent(last)) return [];
@@ -446,21 +612,28 @@ export class Story {
       const [above, below] = [things.slice(0, at), things.slice(at + 1)];
       const [mine, others] = atEnd ? [above, below] : [below, above];
       const groupOf = (el: Element): Group | null => (isMarker(el) ? this.tag(el).group : null);
-      const isWhole = (el: Element): boolean => groupMarkers(groupOf(el) ?? group).every((m) => !groupOf(el) || mine.includes(m));
+      // A pair inside this one is wholly in the row, or is split as well.
+      const isWhole = (el: Element): boolean => {
+        const other = groupOf(el);
+        if (!other || groupMarkers(other).every((m) => mine.includes(m))) return true;
+        const isInner = this.order.get(group.open)! < this.order.get(other.open)! && this.order.get(other.close)! < this.order.get(group.close)!;
+        return isInner && this.sharedRows(other).some((s) => s.row === row);
+      };
       const isClaimed = others.some((el) => {
         const other = groupOf(el);
+        if (!other) return true; // text, which would otherwise come and go with the 'if'
         return other?.inRows && el === (atEnd ? other.open : other.close) && rowOf(other.open) !== rowOf(other.close);
       });
       // With an 'else' in this row, it has parts of two branches.
       if (!isClaimed || !mine.some((el) => !groupOf(el)) || !mine.every(isWhole) || group.separators.some((m) => rowOf(m) === row)) return [];
-      return [() => this.splitOff(group, row, atEnd)];
+      return [{ row, split: () => this.splitOff(group, row, atEnd) }];
     });
   }
 
   /** Give the part of a row that belongs to an 'if' tags of its own. */
   private splitOff(group: Group, row: Element, atEnd: boolean): void {
     const edge = atEnd ? group.close : group.open;
-    const twin = (tag: Tag): Element => this.marker(new Tag(tag.name, new Map(tag.attrs).set(PART, "true"), tag.closing, tag.raw));
+    const twin = (tag: Tag): Element => this.marker(new Tag(tag.name, new Map(tag.attrs), tag.closing, tag.raw));
     const [open, close] = [twin(group.tag), twin(this.tag(group.close))];
     // The end of a row below the 'else' belongs to the 'else'.
     const separators = atEnd ? group.separators.map((m) => twin(this.tag(m))) : [];
@@ -510,6 +683,13 @@ export class Story {
       else if (marker === group.close) open.pop();
     }
   }
+}
+
+/** The outermost table that has the marker but not the other one. */
+function tableAround(marker: Element, other: Element): Element | null {
+  let found: Element | null = null;
+  for (let el = parent(marker); el; el = parent(el)) if (isW(el, "tbl") && !markersIn(el).includes(other)) found = el;
+  return found;
 }
 
 const rowOf = (marker: Element): Element => ancestor(marker, "tr")!;

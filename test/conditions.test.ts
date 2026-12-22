@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { allW, child, children, isW } from "../src/dom.ts";
+import { maskedSummary } from "../src/check.ts";
 import { checkTemplate } from "../src/index.ts";
 import { lines, open, render, template, textOf, type Block, type Extra } from "./helpers.ts";
 
@@ -29,7 +30,13 @@ test("conditions with a test after a variable, or written as XPath", async () =>
     "${o}/item = 'Tea'": "NY",
     "${o}/total > 5 and ${o}/item = 'Cup'": "NY",
     "${o.item}[2]": "NY",
-    "${o.paid}[1]": "NY",
+    // a path asks whether something is there, whatever it says, and a variable alone asks for its value
+    "${o.paid}[1]": "YY",
+    "${o}/paid": "YY",
+    "./gift": "YY",
+    "/shop/order[1]/paid": "YY",
+    "/shop/order[3]/paid": "NN",
+    "${o.paid}": "NY",
     "${o}[total > 5]/item[@kind='x']": "NY",
     "count(${o}/item) = 2": "NY",
     "count(${o.item}) > 1 or ${o.gift} = 'true'": "YY",
@@ -136,4 +143,51 @@ test("format patterns without 'format:'", async () => {
   for (const [format, value, shown] of cases) {
     assert.deepEqual(lines(await render(template([[`<wr:out select='/a' ${format}/>`]]), { xml: `<a>${value}</a>` })), [shown], format);
   }
+});
+
+test("the styles of select that templates use most", async () => {
+  const xml = `<p><h><id>7</id></h><as><a t="main"><k>q1</k><v>No</v><e/><d desc="First">1</d></a><a t="side"><k>q2</k><v>0</v><d desc="Second">2</d></a></as></p>`;
+  const each = async (select: string): Promise<string> => {
+    const tag = select.startsWith("if ") ? [`<wr:if ${select.slice(3)}>`, "Y", "<wr:else/>", "N", "</wr:if>"] : [`<wr:out ${select}/>`];
+    const t = template([["<wr:forEach select='//as' var='r'>", "<wr:forEach select='./a' var='n'>", ...tag, ";", "</wr:forEach>", "</wr:forEach>"]]);
+    assert.deepEqual((await checkTemplate(t)).problems, [], select);
+    return (lines(await render(t, { xml }))[0] as string);
+  };
+  const expected: Record<string, string> = {
+    "select='${n.v}'": "No;0;", "select='./v'": "No;0;", "select='${n}/v'": "No;0;", "select='/p/h/id'": "7;7;", "select='//h/id'": "7;7;", "select='${n.d/@desc}'": "First;Second;",
+    "select='${n.v}' nickname='Jo\u2019s value'": "No;0;", "select='//as/a[k='q2']/v' nickname='x'": "0;0;", "select=\"${r}/a[k = 'q2']/v\"": "0;0;", "select=\"../a[k='q1']/v\"": "No;No;",
+    "select=\"//as/a[@*[local-name()='t']='side']/d/@desc\"": "Second;Second;",
+    "if select='./v' notEmpty='true'": "YY", "if select='./e' notEmpty='true'": "NN", "if select='./e'": "YN", "if select='/p/none' notEmpty='true'": "NN",
+    "if select=\"//as/a[k='q2']/v\" notEmpty='true'": "YY", "if select='${n}/v=&quot;No&quot;'": "YN", "if select='${n}/v=&quot;No&quot; or ${n}/v=&quot;0&quot;'": "YY",
+    "if select=\"//id='7'\"": "YY", "if select=\"${n.v}[. = '0']\"": "NY", "if select='${n}[@*[local-name()=&quot;t&quot;]=&quot;main&quot;]'": "YN", "if select=\"${r}/a[k='q9']/v\"": "NN",
+    "if select=\"/p/as/a[(k != 'q1') and (k != 'q2')]\"": "NN", "if select=\"${n}[${n.d/@desc} = 'First']\"": "YN",
+  };
+  for (const [select, shown] of Object.entries(expected)) assert.equal(await each(select), select.startsWith("if ") ? shown.replace(/./g, "$&;") : shown, select);
+});
+
+test("tags with quotes that aren't escaped, and tags that can't be read", async () => {
+  const t = template([["<wr:forEach select='/shop/order[@code='A' and gift = 'true']' nickname='Jo's' var='o'>", "<wr:out select='${o}/item' nickname=\u2018it\u2019s\u2019/>", "</wr:forEach>"]]);
+  assert.deepEqual((await checkTemplate(t)).problems, []);
+  assert.deepEqual(lines(await render(t, { xml: SHOP })), ["Pen"]);
+
+  const broken = template([["a", "<wr:out select='/secret = \"x' 5>"]]);
+  const checked = await checkTemplate(broken);
+  assert.match(checked.problems[0]!.message, /can't be read, so it stays in the document: <wr:out/);
+  assert.match((await render(broken, { xml: SHOP })).issues[0]!.message, /can't be read/);
+  const short = maskedSummary([checked]);
+  assert.match(short, /<wr:out select='\/x = "x' x>/);
+  assert.doesNotMatch(short, /secret/);
+});
+
+test("a condition over a part of a table, or of a row", async () => {
+  const [yes, no, fi] = ["<wr:if select='/shop'>", "<wr:if select='/shop/none'>", "</wr:if>"];
+  const shown = async (...blocks: Block[]): Promise<unknown> => {
+    assert.deepEqual((await checkTemplate(template(blocks))).problems, []);
+    return lines(await render(template(blocks), { xml: SHOP })).map((l) => (typeof l === "string" ? l : l.map((r) => r.join("|"))));
+  };
+  const around = (first: string, second: string): Block[] => [["Intro", first], "Text", { rows: [["a", "1"], [["b", fi], "2"], ["c", ["3", second]], ["d", "4"]] }, "More", [fi, "End"]];
+  assert.deepEqual(await shown(...around(yes, yes)), ["Intro", "Text", ["a|1", "b|2", "c|3", "d|4"], "More", "End"]);
+  assert.deepEqual(await shown(...around(no, yes)), ["Intro", ["|2", "c|3", "d|4"], "More", "End"]);
+  assert.deepEqual(await shown(...around(yes, no)), ["Intro", "Text", ["a|1", "b|2", "c|3"], "End"]);
+  assert.deepEqual(await shown({ rows: [["Name", [no, "5"], [fi, "6"]], [[no, "x"], ["y", fi], ""]] }), [["Name||6"]]);
 });

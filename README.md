@@ -123,8 +123,9 @@ templates, or are a best guess. Check them first if output differs:
 
 - A paragraph or table row that held only `forEach`, `if`, `set` or similar tags is removed. The row of a closing
   `forEach` stays as a blank row unless it has `deleteRow='true'`.
-- An `if` on a value is false for a missing node, `0`, `false` and `no`. When its select starts with `!` it only
-  asks whether something was found.
+- An `if` on an XPath to a node, such as `/order/reply` or `${order}/reply`, is true when the node is there, also when its
+  value is `No`, `false` or `0`. An empty node counts too, unless the tag has `notEmpty='true'`. On anything else, such as
+  a variable alone or JSON, `0`, `false` and `no` are false; a `!` in front asks only whether something was found.
 - `out` on several values prints the first one.
 - An invalid select, or an undefined variable, stops generation. A value that doesn't fit its `type` is printed
   unchanged and reported (in `Errors`, when `TrackErrors` is on).
@@ -132,13 +133,14 @@ templates, or are a best guess. Check them first if output differs:
   nothing comes before it. Inside one paragraph or a header it is a plain page break, and between table rows it is left out;
   both are reported.
 - A condition that isn't an equation but is a valid XPath, such as `${order.total}[. != 0]` or
-  `string-length(/a/b) = 1 and /a/c`, is read as XPath. A path that ends in a test is true when it finds something, whatever
-  the value, so `${order.paid}[. = 'false']` is true for an order that isn't paid.
+  `string-length(/a/b) = 1 and /a/c`, is read as XPath.
 - A `format` without `category:` or `format:` is taken as the pattern itself, such as `#,##0.00` or `dd/MM/yyyy`.
 - An `if` that begins in the last row of a table, with nothing after it in the table, is about what follows the table.
 - In a loop, a relative path such as `./name` starts at the record of the innermost loop.
-- When an `if` and another tag each cover a part of the same table row and go on in other rows, the row goes with the other
-  tag and the `if` decides only about its own part.
+- An `if` that covers only a part of a table or a row decides about that part. A row it leaves without any content is
+  removed, unless the tag has `deleteRow='false'`. A `forEach` that covers a part of a row repeats the whole row.
+- Quotes inside a value that should have been escaped are accepted where the end of the value is clear. A tag that can't be
+  read stays in the document and is reported.
 - Dates and numbers are formatted as US English.
 - Charts keep the template's styling, but "Edit data" in Word has no workbook behind it.
 - PDF layout is LibreOffice's, so line and page breaks can differ from Word's and Windward's.

@@ -9,7 +9,7 @@ import { DocgenError, errorMessage } from "./errors.ts";
 import { Formula } from "./formula.ts";
 import { hasWindwardTags, Package, storyParts } from "./package.ts";
 import { isPdf, pdfFieldNames } from "./pdf.ts";
-import { DRAWING_TAG, hasContent, isMarker, isPaired, markerId, parseTags, Story, Tag, type Group } from "./tags.ts";
+import { DRAWING_TAG, hasContent, isMarker, isPaired, markerId, parseTags, Story, Tag, UNREAD, type Group } from "./tags.ts";
 
 export interface Problem {
   message: string;
@@ -36,15 +36,18 @@ export interface Checked {
 
 export async function checkTemplate(data: Uint8Array): Promise<Checked> {
   let outline: Outline[] = [];
+  const unread: string[] = [];
   try {
     if (isPdf(data)) return await checkPdf(data);
-    outline = outlineOf(new Package(data));
+    outline = outlineOf(new Package(data), unread);
   } catch (error) {
     return { problems: [{ message: describe(error), tag: "" }], outline, datasources: [], parameters: [] };
   }
   const tags = outline.flatMap((o) => o.tags).filter((t) => t !== null);
-  if (!tags.length) return { problems: [], outline, datasources: [], parameters: [] };
+  const missed = unread.map((raw) => ({ message: `${UNREAD}: ${raw}`, tag: "" }));
+  if (!tags.length) return { problems: missed, outline, datasources: [], parameters: [] };
   const probe = new Probe();
+  probe.problems.push(...missed);
   try {
     probe.problems.push(...(await probe.render(data)).issues.filter((i) => i.message !== "the chart has no data"));
   } catch (error) {
@@ -199,10 +202,11 @@ class Probe extends Engine {
   }
 }
 
-function outlineOf(pkg: Package): Outline[] {
+function outlineOf(pkg: Package, unread: string[]): Outline[] {
   const fillControls = !hasWindwardTags(pkg);
   return storyParts(pkg).flatMap((part) => {
     const story = new Story(pkg.xml(part), part, fillControls, false);
+    unread.push(...story.unread);
     const name = part === pkg.main ? "body" : part.split("/").at(-1)!.replace(".xml", "");
     return allW(story.root, "p").flatMap((p) => {
       const tags: (Tag | null)[] = [];
@@ -242,6 +246,7 @@ const KNOWN = /^(select|test|value|condition|url|display|format|pattern|var|vars
 const EXPRESSIONS = /^(select|test|value|condition|url|display|graph[\w-]*select)$/;
 /** Words that number and date formats are made of. Any other word there is shown on the page, so it is left out. */
 const FORMAT_WORD = /^(category|format|type|decimals|negformat|currency|number|percentage|percent|date|time|custom|general|text|d+|m+|y+|h+|s+|am|pm|a|p|red|blue|green|black)$/i;
+const TAG_NAMES = new Set(["out", "foreach", "if", "else", "switch", "case", "set", "query", "import", "link", "bookmark", "chart"]);
 const WORDS = new Set(("and or div mod not true false null order by asc ascending desc descending as cellcolor").split(" "));
 
 /** Replaces names by n1, n2 and so on, the same name always by the same number. */
@@ -283,7 +288,14 @@ export class Mask {
     return (value.trim().startsWith("'") ? "'" : "") + (refsIn(value).map((r) => `x\${${this.expression(r)}}`).join("") || "x");
   }
 
+  /** The quotes, signs and names of attributes of a tag that can't be read, without its values. */
+  private shape(raw: string): string {
+    return raw.slice(0, 300).replace(/[\p{L}\p{N}_-]+/gu, (word) => (/^wr$/.test(word) || TAG_NAMES.has(word.toLowerCase()) || KNOWN.test(word.toLowerCase()) ||
+      SETTINGS.has(word.toLowerCase()) || WORDS.has(word.toLowerCase()) ? word : "x")).replace(/[^\s\w'"`<>/=[\](){}$!@.,:;*&|\\#-]/g, "?");
+  }
+
   message(text: string): string {
+    if (text.startsWith(UNREAD)) return `${UNREAD}: ${this.shape(text.slice(UNREAD.length + 2))}`;
     const tags: string[] = [];
     // Tags first, because they contain quotes themselves. Then everything between the first quote and the last goes.
     let out = text;

@@ -153,7 +153,7 @@ test("a row in which one branch ends and the next begins", async () => {
   assert.deepEqual(await shown(yes, NO), ["Head|h", "None|n", "End|e"]);
   assert.deepEqual(await shown(NO, yes), ["Head|h", "Closed|c", "End|e"]);
   // content of both branches in one row
-  assert.deepEqual(await table([[yes, "a"], "b"], [["c", ELSE, "x"], "y"], [["z", FI], "."]), [["a", "b"], ["c", ""]]);
+  assert.deepEqual(await table([[yes, "a"], "b"], [["c", ELSE, "x"], "y"], [["z", FI], "."]), [["a", "b"], ["c", ""], ["", "."]]);
   assert.deepEqual(await table([[NO, "a"], "b"], [["c", ELSE, "x"], "y"], [["z", FI], "."]), [["x", "y"], ["z", "."]]);
 });
 
