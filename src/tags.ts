@@ -1,0 +1,354 @@
+/**
+ * Find the <wr:...> tags in a Word part and turn each one into a marker element.
+ *
+ * Windward's designer has stored tags in several ways. All of these are read:
+ *   fields:           { AUTOTEXTLIST \t "<wr:out select='...'/>" }
+ *   content controls: the tag is in the control's Tag property
+ *   plain text:       <wr:out select='...'/> typed into the document
+ *   drawings:         the tag is in the alt text of a chart or picture
+ */
+import { decodeXML } from "entities";
+
+import {
+  after, all, allW, ancestor, append, before, child, children, copy, firstW, getW, is, isW, makeW, MC, parent, remove,
+  setText, WP, type Element,
+} from "./dom.ts";
+import { DocgenError } from "./errors.ts";
+
+const MARKER_NS = "urn:docgen:marker";
+/** On a drawing's properties: the number of the tag it carries. */
+export const DRAWING_TAG = "docgen-tag";
+/** On a paragraph: a control tag was here, or an out tag was here. */
+export const CONTROL = "docgen-control";
+export const OUTPUT = "docgen-output";
+
+const TAG = /<(\/?)wr:(\w+)((?:\s+[\w:.-]+\s*=\s*(?:'[^']*'|"[^"]*"))*)\s*(\/?)>/g;
+const ATTR = /([\w:.-]+)\s*=\s*(?:'([^']*)'|"([^"]*)")/g;
+const PAIRED = new Set(["foreach", "if", "switch", "link"]);
+const SEPARATORS: Record<string, string> = { else: "if", case: "switch" };
+const BLOCKS = ["body", "tc", "txbxContent", "hdr", "ftr", "footnote", "endnote", "comment"];
+
+export const isPaired = (tag: Tag): boolean => PAIRED.has(tag.name);
+export const isMarker = (el: Element | null | undefined): el is Element => is(el, MARKER_NS, "tag");
+export const markerId = (el: Element): string => el.getAttribute("id") ?? "";
+export const markersIn = (el: Element): Element[] => all(el, isMarker);
+
+export class Tag {
+  readonly name: string;
+  readonly attrs: ReadonlyMap<string, string>;
+  readonly closing: boolean;
+  /** The tag as it was written, for messages. */
+  readonly raw: string;
+  group: Group | null = null;
+
+  constructor(name: string, attrs: Map<string, string>, closing: boolean, raw: string) {
+    this.name = name;
+    this.attrs = attrs;
+    this.closing = closing;
+    this.raw = raw;
+  }
+
+  get(name: string): string {
+    return this.attrs.get(name.toLowerCase()) ?? "";
+  }
+
+  get select(): string {
+    return this.attrs.get("select") ?? this.attrs.get("test") ?? this.get("value");
+  }
+
+  get enabled(): boolean {
+    return !["off", "autotag-only", "false"].includes(this.get("enabled").toLowerCase());
+  }
+}
+
+/** An open tag, its else or case tags, and its close tag. */
+export interface Group {
+  tag: Tag;
+  open: Element;
+  separators: Element[];
+  close: Element;
+  /** The tags sit in different cells of one table, so whole rows are repeated or removed. */
+  inRows: boolean;
+}
+
+export const groupMarkers = (g: Group): Element[] => [g.open, ...g.separators, g.close];
+
+/** Word turns straight quotes into curly ones while typing. */
+const straighten = (text: string): string => text.replace(/[\u2018\u2019]/g, "'").replace(/[\u201c\u201d]/g, '"').replace(/\u00a0/g, " ");
+
+export function parseTags(text: string): Tag[] {
+  return [...straighten(text).matchAll(TAG)].map((m) => {
+    const attrs = new Map([...m[3]!.matchAll(ATTR)].map((a) => [a[1]!.toLowerCase(), decodeXML(a[2] ?? a[3] ?? "")]));
+    return new Tag(m[2]!.toLowerCase(), attrs, Boolean(m[1]), m[0]);
+  });
+}
+
+const unescapeField = (text: string): string => text.replace(/\\([\\"])/g, "$1");
+
+/** One document part, with its tags found, paired and put where the engine can process them. */
+export class Story {
+  readonly root: Element;
+  readonly part: string;
+  readonly tags = new Map<string, Tag>();
+  private readonly groups: Group[] = [];
+
+  constructor(root: Element, part: string) {
+    this.root = root;
+    this.part = part;
+    this.dropFallbacks();
+    this.fields();
+    this.contentControls();
+    for (const p of allW(root, "p")) this.plainText(p);
+    this.drawings();
+    this.unwrap();
+    this.pair();
+    for (const group of this.groups) this.place(group);
+  }
+
+  tag(marker: Element): Tag {
+    return this.tags.get(markerId(marker))!;
+  }
+
+  // ---- finding tags
+
+  private marker(tag: Tag, format?: Element | null): Element {
+    const el = this.root.ownerDocument!.createElementNS(MARKER_NS, "wrm:tag");
+    const id = String(this.tags.size + 1);
+    el.setAttribute("id", id);
+    this.tags.set(id, tag);
+    if (format) el.appendChild(copy(format));
+    return el;
+  }
+
+  /** A text box is stored twice; keep one copy when it has tags, so they run once. */
+  private dropFallbacks(): void {
+    for (const alt of all(this.root, (el) => is(el, MC, "AlternateContent"))) {
+      const fallback = child(alt, "Fallback", MC);
+      if (child(alt, "Choice", MC) && fallback?.toString().includes("wr:")) remove(fallback);
+    }
+  }
+
+  private fields(): void {
+    for (const simple of allW(this.root, "fldSimple")) {
+      const tags = parseTags(unescapeField(getW(simple, "instr")));
+      if (!tags.length) continue;
+      const run = child(simple, "r");
+      before(simple, ...tags.map((t) => this.marker(t, run && child(run, "rPr"))));
+      remove(simple);
+    }
+    if (!allW(this.root, "instrText").map((t) => t.textContent).join("").includes("wr:")) return;
+    for (const run of allW(this.root, "r")) if (child(run, "fldChar") || child(run, "instrText")) splitRun(run);
+    interface Field { runs: Element[]; code: string; inResult: boolean; format?: Element }
+    const open: Field[] = [];
+    for (const run of allW(this.root, "r")) {
+      const char = child(run, "fldChar");
+      const kind = char ? getW(char, "fldCharType") : "";
+      if (kind === "begin") open.push({ runs: [], code: "", inResult: false });
+      for (const field of open) field.runs.push(run);
+      const top = open.at(-1);
+      if (!top) continue;
+      if (kind === "separate") {
+        top.inResult = true;
+      } else if (kind === "end") {
+        open.pop();
+        const tags = parseTags(unescapeField(top.code));
+        if (tags.length) this.replaceField(top.runs, tags, top.format);
+      } else if (top.inResult) {
+        top.format ??= child(run, "rPr");
+      } else {
+        top.code += allW(run, "instrText").map((t) => t.textContent).join("");
+      }
+    }
+  }
+
+  private replaceField(runs: Element[], tags: Tag[], format?: Element): void {
+    const begin = runs[0]!;
+    before(begin, ...tags.map((t) => this.marker(t, format ?? child(begin, "rPr"))));
+    const home = ancestor(begin, "p");
+    for (const run of runs) {
+      if (!run.parentNode) continue;
+      const p = ancestor(run, "p");
+      remove(run);
+      if (p && p !== home && p.parentNode && !firstW(p, "r") && !markersIn(p).length) remove(p);
+    }
+  }
+
+  private contentControls(): void {
+    for (const control of allW(this.root, "sdt")) {
+      const props = child(control, "sdtPr");
+      if (!props || !control.parentNode) continue;
+      const values = children(props).filter((el) => isW(el, "tag") || isW(el, "alias")).map((el) => getW(el, "val"));
+      const tags = values.map(parseTags).find((t) => t.length);
+      if (!tags) continue;
+      const content = child(control, "sdtContent");
+      const run = content && firstW(content, "r");
+      const markers = tags.map((t) => this.marker(t, run && child(run, "rPr")));
+      if (isBlock(parent(control))) {
+        const p = makeW(control, "p");
+        const format = content && firstW(content, "pPr");
+        append(p, ...(format ? [copy(format)] : []), ...markers);
+        before(control, p);
+      } else {
+        before(control, ...markers);
+      }
+      remove(control);
+    }
+  }
+
+  private plainText(p: Element): void {
+    const texts = (): Element[] => allW(p, "t").filter((t) => ancestor(t, "p") === p);
+    if (!texts().map((t) => t.textContent).join("").includes("wr:")) return;
+    for (const run of allW(p, "r")) if (ancestor(run, "p") === p) splitRun(run);
+    const nodes = texts();
+    const whole = straighten(nodes.map((t) => t.textContent).join(""));
+    for (const m of [...whole.matchAll(TAG)].reverse()) {
+      const end = m.index + m[0].length;
+      const hit: { t: Element; at: number }[] = [];
+      let at = 0;
+      for (const t of nodes) {
+        const length = t.textContent!.length;
+        if (at < end && at + length > m.index) hit.push({ t, at });
+        at += length;
+      }
+      const start = hit[0]!;
+      const last = hit.at(-1)!;
+      const run = ancestor(start.t, "r")!;
+      const tail = last.t.textContent!.slice(end - last.at);
+      const rest = copy(ancestor(last.t, "r")!);
+      const head = start.t.textContent!.slice(0, m.index - start.at);
+      for (const { t } of hit) setText(t, "");
+      setText(start.t, head);
+      const marker = this.marker(parseTags(m[0])[0]!, child(run, "rPr"));
+      after(run, marker);
+      if (tail) {
+        setText(child(rest, "t")!, tail);
+        after(marker, rest);
+      }
+    }
+    for (const t of texts()) if (!t.textContent) remove(ancestor(t, "r")!);
+  }
+
+  private drawings(): void {
+    for (const props of all(this.root, (el) => is(el, WP, "docPr"))) {
+      for (const name of ["descr", "title"]) {
+        const tag = parseTags(props.getAttribute(name) ?? "")[0];
+        if (!tag) continue;
+        const id = String(this.tags.size + 1);
+        this.tags.set(id, tag);
+        props.setAttribute(DRAWING_TAG, id);
+        props.removeAttribute(name);
+        break;
+      }
+    }
+  }
+
+  /** Ordinary content controls and tracked insertions that contain tags are replaced by their content. */
+  private unwrap(): void {
+    const tagged = (el: Element): boolean => markersIn(el).length > 0;
+    for (const control of allW(this.root, "sdt").reverse()) {
+      if (!tagged(control) && !all(control, (el) => el.hasAttribute(DRAWING_TAG)).length) continue;
+      const content = child(control, "sdtContent");
+      if (content) before(control, ...children(content));
+      remove(control);
+    }
+    for (const wrapper of allW(this.root, "ins", "smartTag", "customXml").reverse()) {
+      if (!tagged(wrapper)) continue;
+      before(wrapper, ...children(wrapper).filter((c) => !c.localName!.endsWith("Pr")));
+      remove(wrapper);
+    }
+  }
+
+  // ---- pairing and placing
+
+  private pair(): void {
+    const open: { tag: Tag; open: Element; separators: Element[] }[] = [];
+    for (const marker of markersIn(this.root)) {
+      const tag = this.tag(marker);
+      const top = open.at(-1);
+      if (tag.closing) {
+        if (top?.tag.name !== tag.name) {
+          throw new DocgenError(`${tag.raw} doesn't match: expected ${top ? `</wr:${top.tag.name}>` : "no closing tag"}`);
+        }
+        open.pop();
+        const group: Group = { ...top, close: marker, inRows: false };
+        if (group.tag.enabled) {
+          this.groups.push(group);
+          for (const m of groupMarkers(group)) this.tag(m).group = group;
+        } else {
+          groupMarkers(group).forEach(remove); // a disabled pair behaves as if the tags weren't there
+        }
+      } else if (SEPARATORS[tag.name]) {
+        if (top?.tag.name !== SEPARATORS[tag.name]) throw new DocgenError(`${tag.raw} is outside its <wr:${SEPARATORS[tag.name]}>`);
+        top!.separators.push(marker);
+      } else if (isPaired(tag)) {
+        open.push({ tag, open: marker, separators: [] });
+      }
+    }
+    const left = open.at(-1);
+    if (left) throw new DocgenError(`${left.tag.raw} has no </wr:${left.tag.name}>`);
+  }
+
+  /** Move markers so that a group's tags sit side by side in one paragraph, block or table. */
+  private place(group: Group): void {
+    const markers = groupMarkers(group);
+    let common = commonAncestor(markers);
+    while (!isBlock(common) && !["p", "hyperlink", "tbl"].some((n) => isW(common, n))) common = parent(common)!;
+    if (isW(common, "tbl")) {
+      group.inRows = true;
+      for (const m of markers) {
+        let cell = ancestor(m, "tc")!;
+        while (ancestor(cell, "tbl") !== common) cell = ancestor(cell, "tc")!;
+        this.lift(m, cell, m === group.close);
+      }
+    } else if (isBlock(common)) {
+      for (const m of markers) this.lift(m, common, m === group.close);
+    } else {
+      for (const m of markers) moveOut(m, childOf(common, m), m === group.close);
+    }
+  }
+
+  /** Make the marker a direct child of a paragraph that is a direct child of block. */
+  private lift(marker: Element, block: Element, isClose: boolean): void {
+    const holder = childOf(block, marker);
+    if (isW(holder, "p")) {
+      moveOut(marker, childOf(holder, marker), isClose);
+    } else {
+      const p = makeW(holder, "p");
+      if (isClose) after(holder, p);
+      else before(holder, p);
+      append(p, marker);
+    }
+  }
+}
+
+function moveOut(marker: Element, wrapper: Element, isClose: boolean): void {
+  if (wrapper === marker) return;
+  if (isClose) after(wrapper, marker);
+  else before(wrapper, marker);
+}
+
+const isBlock = (el: Element | null): boolean => BLOCKS.some((n) => isW(el, n));
+
+function childOf(ancestorEl: Element, el: Element): Element {
+  while (parent(el) !== ancestorEl) el = parent(el)!;
+  return el;
+}
+
+function commonAncestor(elements: Element[]): Element {
+  const chains = elements.map((el) => {
+    const chain: Element[] = [];
+    for (let p = parent(el); p; p = parent(p)) chain.push(p);
+    return chain;
+  });
+  return chains[0]!.find((a) => chains.every((c) => c.includes(a)))!;
+}
+
+/** Give each child of a run its own run. */
+function splitRun(run: Element): void {
+  const format = child(run, "rPr");
+  for (const part of children(run).filter((c) => c !== format).slice(1).reverse()) {
+    const single = copy(run, false);
+    append(single, ...(format ? [copy(format)] : []), part);
+    after(run, single);
+  }
+}
