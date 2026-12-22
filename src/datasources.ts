@@ -13,7 +13,8 @@ export type SourceKind = "xml" | "json" | "sql";
 
 export interface Source {
   readonly kind: SourceKind;
-  query(select: string, resolve: Resolve): Promise<Item[]>;
+  /** current: the record that the tag is in, for relative paths such as ./name. */
+  query(select: string, resolve: Resolve, current?: Item): Promise<Item[]>;
   /** Evaluate a path relative to an item that query() returned. */
   child(item: Item, path: string, resolve: Resolve): Promise<Item[]>;
   /** All the data, for finding values by name. SQL has none, because it needs a select. */
@@ -224,8 +225,9 @@ export class XmlSource implements Source {
     return keys.length ? sortItems(this, found, keys, resolve) : found;
   }
 
-  query(select: string, resolve: Resolve): Promise<Item[]> {
-    return this.run(this.root.ownerDocument, select, resolve);
+  query(select: string, resolve: Resolve, current?: Item): Promise<Item[]> {
+    const inside = isElement(current) && current.ownerDocument === this.root.ownerDocument;
+    return this.run(inside ? current : this.root.ownerDocument, select, resolve);
   }
 
   async child(item: Item, path: string, resolve: Resolve): Promise<Item[]> {

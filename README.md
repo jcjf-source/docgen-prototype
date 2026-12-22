@@ -134,6 +134,7 @@ templates, or are a best guess. Check them first if output differs:
 - A condition that isn't an equation but is a valid XPath, such as `${order.total}[. != 0]` or
   `string-length(/a/b) = 1 and /a/c`, is read as XPath. A path that ends in a test is true when it finds something, whatever
   the value, so `${order.paid}[. = 'false']` is true for an order that isn't paid.
+- In a loop, a relative path such as `./name` starts at the record of the innermost loop.
 - When an `if` and another tag each cover a part of the same table row and go on in other rows, the row goes with the other
   tag and the `if` decides only about its own part.
 - Dates and numbers are formatted as US English.

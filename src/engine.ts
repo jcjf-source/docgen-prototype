@@ -184,10 +184,15 @@ export class Engine {
     return out;
   };
 
+  /** The record that the innermost loop is at. A loop over plain values has none, so then it is the one around it. */
+  private get current(): Item {
+    return this.context.findLast(isElement);
+  }
+
   protected formula(text: string, source: Source | null): Promise<unknown> {
     return new Formula(text, {
       resolve: async (ref) => (await this.resolve(ref)).map(scalar),
-      data: async (select) => (await (source ?? this.source("")).query(select, this.resolve)).map(scalar),
+      data: async (select) => (await (source ?? this.source("")).query(select, this.resolve, this.current)).map(scalar),
       totals: this.totals,
     }).evaluate();
   }
@@ -202,10 +207,10 @@ export class Engine {
     const source = this.tagSource(tag);
     const { kind, body } = this.classify(text, source, mode);
     const own = kind === "query" && /^\(*\$\{/.test(body) ? this.sourceOf(body.replace(/^\(+/, ""), tag) : null;
-    if (own) return own.query(body, this.resolve);
+    if (own) return own.query(body, this.resolve, this.current);
     if (kind === "equation") return listed(await this.formula(body, source));
     if (kind === "variable") return this.resolve(body);
-    if (kind === "query") return (source ?? this.source(tag.get("datasource"))).query(body, this.resolve);
+    if (kind === "query") return (source ?? this.source(tag.get("datasource"))).query(body, this.resolve, this.current);
     return kind === "nothing" ? [] : [await replaceRefs(body, this.refText)];
   }
 
@@ -891,9 +896,12 @@ export class Engine {
     const extra: Element[] = [];
     const back: Element[] = [];
     const segments: Element[][] = [[]];
-    type Where = number | "before" | "after";
     let place = "before" as Where;
     for (const row of region) {
+      if (group.separators.some((m) => markersIn(row).some((el) => markerId(el) === markerId(m)))) {
+        place = this.splitBranches(row, group, segments, place, extra, back);
+        continue;
+      }
       const places: Where[] = [];
       let closes = false;
       let tagged = false;
@@ -934,6 +942,45 @@ export class Engine {
     return { made, back };
   }
 
+  /**
+   * A row with an 'else' or 'case' can hold the end of one branch and the start of the next, such as '[:forEach][else] None'.
+   * Each branch gets a copy of the row with its own part, and tags alone get a row that is not output.
+   */
+  private splitBranches(row: Element, group: Group, segments: Element[][], start: Where, extra: Element[], back: Element[]): Where {
+    let place = start;
+    const things: { el: Element; place: Where }[] = [];
+    for (const el of all(row, (e) => isMarker(e) || isW(e, "r"))) {
+      const id = isMarker(el) ? markerId(el) : "";
+      if (id && id === markerId(group.close)) place = "after";
+      else if (id && id === markerId(group.open)) place = segments.length - 1;
+      else if (id && group.separators.some((m) => markerId(m) === id)) place = segments.push([]) - 1;
+      else if (isMarker(el) || hasContent(el)) things.push({ el, place });
+    }
+    const branches = [...new Set(things.map((t) => t.place).filter((p) => typeof p === "number"))];
+    const shows = (p: Where): boolean => things.some((t) => t.place === p && (!isMarker(t.el) || !this.story.tag(t.el).group));
+    for (const branch of branches) {
+      const mine = things.filter((t) => t.place === branch).map((t) => t.el);
+      if (!shows(branch)) {
+        segments[branch]!.push(tagRow(mine.map(clone)));
+        continue;
+      }
+      const piece = clone(row);
+      const copies = all(piece, (e) => isMarker(e) || isW(e, "r"));
+      all(row, (e) => isMarker(e) || isW(e, "r")).forEach((el, i) => {
+        const thing = things.find((t) => t.el === el);
+        if (thing && typeof thing.place === "number" && thing.place !== branch) remove(copies[i]!);
+      });
+      dropMarkers(piece, group);
+      segments[branch]!.push(piece);
+    }
+    if (!branches.some(shows) && things.some((t) => typeof t.place !== "number")) {
+      for (const t of things) if (typeof t.place === "number") remove(t.el);
+      dropMarkers(row, group);
+      (shows("before") ? extra : back).push(row);
+    }
+    return place;
+  }
+
   /** In '[:if][:forEach] Totals' the inner close tag must stay with the repeated rows, so it gets a row of its own. */
   private moveClosers(row: Element, close: Element, segment: Element[]): void {
     const markers = markersIn(row);
@@ -962,6 +1009,9 @@ export class Engine {
     return cell.falseIf;
   }
 }
+
+/** Where something in a table row is: in a branch, or before or after the whole group. */
+type Where = number | "before" | "after";
 
 /** Where a tag stands: an element of the same document, the format of its text, and whether blocks may go there. */
 export interface Place {

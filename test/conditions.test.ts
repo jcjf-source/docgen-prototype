@@ -37,6 +37,10 @@ test("conditions with a test after a variable, or written as XPath", async () =>
     "(string-length(/shop/order[1]/total) = 4) and (string-length(/shop/order[@code='B']/total) = 4)": "YY",
     "string-length(/shop/none) != 0 and string-length(/shop/order[total=0]/total) != 0": "NN",
     "/shop/order[2]/paid = 'true' and ${o.@code} = 'A'": "YN",
+    // relative to the record of the loop
+    "./item[@kind='y']": "NY",
+    "string-length(./item[1]) = 3 and ./total > 5": "NY",
+    "../order[1]/gift = 'true' and ./paid = 'true'": "NY",
     // equations work as before
     "${o.total} > 5 and ${o.gift} = 'false'": "NY",
     "=LEN(${o.total}) = 4": "YY",
@@ -110,4 +114,14 @@ test("a break inside one paragraph is a page break, and in a table it is reporte
   const rows = template([{ rows: [[LOOP("odd") , "a"], ["b", "</wr:forEach>"]] }]);
   assert.match((await checkTemplate(rows)).problems[0]!.message, /left out/);
   assert.match((await render(rows, { xml: SHOP })).issues[0]!.message, /left out/);
+});
+
+test("relative paths start at the record of the innermost loop", async () => {
+  const t = template([[
+    "<wr:forEach select='/shop/order' var='o'>", "<wr:out select='./@code'/>", ":", "<wr:forEach select='./item' var='i'>", "<wr:out select='../@code'/>",
+    "<wr:out select='./@kind'/>", " ", "</wr:forEach>", "<wr:out select='./total' type='NUMBER' format='category:number;format:0.0;'/>",
+    "<wr:out select='=DATA(\"./gift\")'/>", "<wr:out select='/shop/order[1]/@code'/>", ";", "</wr:forEach>",
+  ]]);
+  assert.deepEqual((await checkTemplate(t)).problems, []);
+  assert.deepEqual(lines(await render(t, { xml: SHOP })), ["A:Ax 0.0trueA;B:By Bx 12.5falseA;"]);
 });

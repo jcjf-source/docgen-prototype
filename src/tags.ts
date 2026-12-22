@@ -512,7 +512,7 @@ export function tagRow(markers: Element[]): Element {
   append(row, cell);
   append(cell, p);
   for (const m of markers) {
-    ancestor(m, "p")!.setAttribute(CONTROL, "1");
+    ancestor(m, "p")?.setAttribute(CONTROL, "1");
     append(p, m);
   }
   return row;

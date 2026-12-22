@@ -135,3 +135,24 @@ test("closing tags in the wrong order, with nothing or something between them", 
   assert.match(short, /^ {3}1 {2}<\/wr:foreach> doesn't match: expected <\/wr:if> for <wr:if select="\/n1">\n/);
   assert.match(short, /\n {6}body: \.\.\. <\/wr:foreach>\n {6}body: \.\.\. <\/wr:if>$/);
 });
+
+test("a row in which one branch ends and the next begins", async () => {
+  const yes = IF("/shop");
+  const rows = (first: string, second: string): Parts[][] => [
+    ["Head", "h"], [[first, second, LOOP, OUT("./n")], ["-", OUT("./k")]], ["", ""], [[DONE, ELSE, "None"], "n"], [[FI, ELSE, "Closed"], "c"], [FI, ""], ["End", "e"],
+  ];
+  const data = "<shop><o><n>1</n><k>a</k></o><o><n>2</n><k>b</k></o></shop>";
+  const shown = async (first: string, second: string): Promise<unknown> => {
+    const t = template([{ rows: rows(first, second) }]);
+    assert.deepEqual((await checkTemplate(t)).problems, []);
+    const result = await render(t, { xml: data });
+    assert.deepEqual(result.issues, []);
+    return (lines(result)[0] as string[][]).filter((r) => r.join("") !== "").map((r) => r.join("|"));
+  };
+  assert.deepEqual(await shown(yes, yes), ["Head|h", "1|-a", "2|-b", "End|e"]);
+  assert.deepEqual(await shown(yes, NO), ["Head|h", "None|n", "End|e"]);
+  assert.deepEqual(await shown(NO, yes), ["Head|h", "Closed|c", "End|e"]);
+  // content of both branches in one row
+  assert.deepEqual(await table([[yes, "a"], "b"], [["c", ELSE, "x"], "y"], [["z", FI], "."]), [["a", "b"], ["c", ""]]);
+  assert.deepEqual(await table([[NO, "a"], "b"], [["c", ELSE, "x"], "y"], [["z", FI], "."]), [["x", "y"], ["z", "."]]);
+});
