@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<invoice number="1042">
+  <date>2026-12-22</date>
+  <customer><name>Example Hardware</name><city>Denver</city></customer>
+  <line><item>Hex bolts, box</item><quantity>12</quantity><price>8.5</price></line>
+  <line><item>Work gloves</item><quantity>4</quantity><price>14.25</price></line>
+  <line><item>Step ladder</item><quantity>1</quantity><price>89</price></line>
+</invoice>
