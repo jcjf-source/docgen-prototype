@@ -1,5 +1,6 @@
 *
-!pyproject.toml
-!README.md
-!docgen
-**/__pycache__
+!package.json
+!package-lock.json
+!tsconfig.json
+!tsconfig.build.json
+!src

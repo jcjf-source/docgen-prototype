@@ -7,26 +7,31 @@ This is an independent prototype. It contains no Windward code and is not connec
 
 ## Try it
 
-Needs Python 3.10 or later. PDF, HTML, RTF, text and picture output also need LibreOffice, and picture output
+Needs Node.js 22.18 or later. PDF, HTML, RTF, text and picture output also need LibreOffice, and picture output
 needs `pdftoppm` (poppler-utils).
 
 ```
-pip install -e .
+npm install
+npm run build
+npm link                             # adds the docgen command
 docgen render examples/invoice.docx -d INVOICE=examples/invoice.xml -p discountOver=200 -o invoice.pdf
 docgen inspect template.docx         # the data sources and parameters a template needs
 docgen serve --port 8080             # the web API
 ```
 
-`-d NAME=file` gives the data source name that the template's tags use.
+`-d NAME=file` gives the data source name that the template's tags use. While working on the code,
+`npm run docgen -- render ...` runs it from `src` without a build.
 
-From Python:
+From TypeScript or JavaScript:
 
-```python
-from docgen import Engine, make_source
+```ts
+import { readFile, writeFile } from "node:fs/promises";
+import { Engine, makeSource } from "docgen-prototype";
 
-source = make_source("xml", open("data.xml", "rb").read())
-result = Engine({"MY_DATA": source}, {"customerId": 7}).render(open("template.docx", "rb").read())
-open("out.docx", "wb").write(result.data)
+const source = await makeSource({ type: "xml", data: await readFile("data.xml") });
+const engine = new Engine({ sources: { MY_DATA: source }, parameters: { customerId: 7 } });
+const result = await engine.render(await readFile("template.docx"));
+await writeFile("out.docx", result.data);
 ```
 
 ## Docker
@@ -44,8 +49,7 @@ To change the server's options, repeat the whole command, for example
 `docgen serve --host 0.0.0.0 --allow-sql`. Because the API has no login, `127.0.0.1:` in `-p` keeps it on this
 computer; remove it only on a network you trust.
 
-PostgreSQL and MySQL drivers are included. For SQL Server, build with `--build-arg EXTRAS=sqlserver` and add
-Microsoft's ODBC driver 18, which has its own licence terms, in an image based on this one.
+Drivers for SQL Server, PostgreSQL and MySQL are included.
 
 ## Web API
 
@@ -70,9 +74,9 @@ The server has **no login**, so it listens only on this computer unless you pass
 
 ### SQL
 
-SQLite is built in and tested. SQL Server (`pip install -e .[sqlserver]`, plus Microsoft's ODBC driver 18),
-PostgreSQL (`.[postgres]`) and MySQL (`.[mysql]`) have connection code that has **not been run against a real
-server**. `${variables}` in a query are always sent as bound parameters.
+SQLite, PostgreSQL and MySQL are tested against real databases. SQL Server uses the same code with Microsoft's
+protocol in plain JavaScript, so it needs no ODBC driver, but it has **not been run against a real server** and does
+not support Windows sign-in. `${variables}` in a query are always sent as bound parameters.
 
 ## Where behaviour is a guess
 
@@ -94,6 +98,8 @@ templates, or are a best guess. Check them first if output differs:
 ## Tests
 
 ```
-pip install -e .[test]
-pytest
+npm run typecheck
+npm test
 ```
+
+The PostgreSQL, MySQL and SQL Server tests run only when a connection string is set; see `test/sql.test.ts`.
