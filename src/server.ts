@@ -34,7 +34,16 @@ export interface ServerOptions {
   maxBody?: number;
   workers?: number;
   keepSeconds?: number;
+  /** Gets one line for each job that arrives, finishes or fails, and each request that is refused. */
+  log?: (line: string) => void;
+  /** Also log every request, such as each question about a job's status. */
+  logRequests?: boolean;
 }
+
+type Log = (line: string) => void;
+const seconds = (ms: number): string => `${(ms / 1000).toFixed(1)} s`;
+const kilobytes = (bytes: number): string => `${Math.ceil(bytes / 1024)} KB`;
+const count = (n: number, noun: string): string => `${n} ${noun}${n === 1 ? "" : "s"}`;
 
 interface Job {
   kind: Kind;
@@ -45,6 +54,7 @@ interface Job {
   file?: Uint8Array;
   error?: unknown;
 }
+type Made = Pick<Job, "body" | "file"> & { /** What to log about the result. */ summary?: string; warnings?: string[] };
 
 /** Work in progress and finished results, held in memory until deleted or expired. */
 class Jobs {
@@ -52,25 +62,36 @@ class Jobs {
   private readonly queue: (() => Promise<void>)[] = [];
   private readonly workers: number;
   private readonly keep: number;
+  private readonly log: Log;
   private active = 0;
 
-  constructor(workers: number, keepSeconds: number) {
+  constructor(workers: number, keepSeconds: number, log: Log) {
+    this.log = log;
     this.workers = workers;
     this.keep = keepSeconds * 1000;
   }
 
-  start(kind: Kind, format: string, work: () => Promise<Pick<Job, "body" | "file">>): string {
+  start(kind: Kind, format: string, work: () => Promise<Made>, about: string): string {
     for (const [id, job] of this.jobs) if (job.finished && Date.now() - job.finished > this.keep) this.jobs.delete(id);
     if (this.jobs.size >= 1000) throw new DocgenError("too many jobs are waiting; try again later");
     const id = randomUUID();
     const job: Job = { kind, format, status: WAITING, finished: 0 };
     this.jobs.set(id, job);
+    this.log(`${kind} ${id} received: ${about}`);
+    const received = Date.now();
     this.queue.push(async () => {
       job.status = RUNNING;
+      const started = Date.now();
+      const waited = started - received >= 100 ? ` after waiting ${seconds(started - received)}` : "";
+      const took = () => `in ${seconds(Date.now() - started)}${waited}`;
       try {
-        Object.assign(job, await work());
+        const { body, file, summary, warnings = [] } = await work();
+        Object.assign(job, { body, file });
         job.status = DONE;
+        this.log(`${kind} ${id} done ${took()}${summary ? `: ${summary}` : ""}`);
+        for (const warning of warnings) this.log(`${kind} ${id} warning: ${warning}`);
       } catch (error) {
+        this.log(`${kind} ${id} failed ${took()}: ${errorMessage(error)}`);
         if (!(error instanceof DocgenError)) console.error(`job ${id} failed`, error);
         job.error = error;
         job.status = FAILED;
@@ -121,11 +142,16 @@ const base64 = (data: Uint8Array): string => Buffer.from(data.buffer, data.byteO
 export function makeServer(options: ServerOptions = {}): Server {
   const loader = folderLoader(options.files);
   const maxBody = options.maxBody ?? 100 * 1024 * 1024;
-  const jobs = new Jobs(options.workers ?? 2, options.keepSeconds ?? 3600);
+  // One line for each entry, whatever a message holds.
+  const log: Log = (line) => options.log?.(line.replace(/[\x00-\x1f\x7f-\x9f\u2028\u2029]+/g, " "));
+  const jobs = new Jobs(options.workers ?? 2, options.keepSeconds ?? 3600, log);
 
-  async function document(request: TemplateRequest): Promise<Pick<Job, "body" | "file">> {
+  async function document(request: TemplateRequest): Promise<Made> {
     const made = await generate(request, { loader, allowSql: options.allowSql ?? false });
+    const size = made.data?.length ?? (made.pages ?? []).reduce((sum, page) => sum + page.length, 0);
     return {
+      summary: [made.pageCount ? count(made.pageCount, "page") : "", kilobytes(size)].filter(Boolean).join(", "),
+      warnings: made.issues.map((i) => i.message),
       file: made.data,
       body: {
         Data: made.data ? base64(made.data) : null,
@@ -149,6 +175,8 @@ export function makeServer(options: ServerOptions = {}): Server {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    const path = (req.url ?? "").split("?")[0]!;
+    if (options.logRequests) res.on("finish", () => log(`${req.method} ${path} ${res.statusCode}`));
     const send = (status: number, name = "", body?: unknown): void => {
       const accept = req.headers.accept ?? "";
       const xml = accept.includes("xml") && !accept.includes("json");
@@ -158,14 +186,17 @@ export function makeServer(options: ServerOptions = {}): Server {
       res.setHeader("Content-Length", Buffer.byteLength(text));
       res.end(text);
     };
-    const fail = (status: number, error: unknown): void =>
+    const reply = (status: number, error: unknown): void =>
       send(status, "ServiceError", { Message: errorMessage(error), Type: error instanceof Error ? error.name : "Error" });
+    const fail = (status: number, error: unknown): void => {
+      log(`refused ${req.method} ${path}: ${errorMessage(error)}`);
+      reply(status, error);
+    };
     const refuse = (status: number, message: string): void => {
       res.setHeader("Connection", "close"); // the body was not read
       fail(status, new DocgenError(message));
     };
 
-    const path = (req.url ?? "").split("?")[0]!;
     if (req.method === "GET" && /^\/v2\/version\/?$/.test(path)) {
       return send(200, "Version", { ServiceVersion: VERSION, EngineVersion: VERSION, ServerApiVersion: API_VERSION, ApiVersion: API_VERSION });
     }
@@ -186,7 +217,9 @@ export function makeServer(options: ServerOptions = {}): Server {
         return fail(500, new DocgenError(`the request can't be read: ${errorMessage(error)}`));
       }
       const work = () => (kind === "document" ? document(request) : describe(kind, request));
-      const Guid = jobs.start(kind, (request.OutputFormat || "docx").toLowerCase(), work);
+      const format = String(request.OutputFormat || "docx").toLowerCase();
+      const about = [kind === "document" ? format : "", kilobytes(body.length), kind === "document" ? count(request.Datasources?.length ?? 0, "data source") : ""];
+      const Guid = jobs.start(kind, format, work, about.filter(Boolean).join(", "));
       return send(202, NAMES[kind], { Guid, Tag: request.Tag ?? null });
     }
     if (m && id && req.method === "DELETE" && !extra) {
@@ -196,7 +229,7 @@ export function makeServer(options: ServerOptions = {}): Server {
 
     const job = jobs.get(kind, id);
     if (!job) return fail(404, new DocgenError(`there is no ${kind} ${id}`));
-    if (job.status === FAILED) return fail(500, job.error);
+    if (job.status === FAILED) return reply(500, job.error); // logged when it failed
     if (extra === "status" || job.status !== DONE) return send(job.status);
     if (extra === "file" && kind === "document") {
       if (!job.file) return fail(404, new DocgenError("this document is one file per page; read Pages instead"));
@@ -214,6 +247,7 @@ export function makeServer(options: ServerOptions = {}): Server {
 
   return createServer((req, res) => {
     handle(req, res).catch((error: unknown) => {
+      log(`${req.method} ${(req.url ?? "").split("?")[0]} failed: ${errorMessage(error)}`);
       if (!(error instanceof DocgenError)) console.error(error);
       if (res.headersSent) return void res.destroy();
       res.statusCode = 500;
