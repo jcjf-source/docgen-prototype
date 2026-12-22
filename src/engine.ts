@@ -221,6 +221,8 @@ export class Engine {
     const forced = select.startsWith("!");
     if (forced) select = select.slice(1).trim();
     if (!select) return { kind: "nothing", body: "" };
+    // '/${order}[paid]' and '/${order}/item' are written for '${order}[paid]' and '${order}/item'. In text a slash is a slash.
+    if (mode !== "value") select = select.replace(/(^|[\s(])\/+(?=\$\{[^{}]*\}\s*[[/])/g, "$1");
     const whole = /^\$\{([^{}]*)\}$/.exec(select);
     if (whole) return { kind: "variable", body: whole[1]! };
     // A path below a record, such as ${order}/item[@code='a']. In a condition, what follows the path decides.

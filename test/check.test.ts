@@ -156,3 +156,26 @@ test("a row in which one branch ends and the next begins", async () => {
   assert.deepEqual(await table([[yes, "a"], "b"], [["c", ELSE, "x"], "y"], [["z", FI], "."]), [["a", "b"], ["c", ""]]);
   assert.deepEqual(await table([[NO, "a"], "b"], [["c", ELSE, "x"], "y"], [["z", FI], "."]), [["x", "y"], ["z", "."]]);
 });
+
+test("a condition that begins at the end of a table is about what follows it", async () => {
+  const shown = async (first: string, second: string): Promise<unknown> => {
+    const t = template([
+      [first], { rows: [["Head"], [[LOOP, IF("${o}/n = 1 or ${o}/n = 2"), OUT("${o}/n")]], [[FI, DONE, FI, second]]] }, "Note", [FI], "End",
+      [IF("/shop")], { rows: [[[FI, second, "a"]], ["b"]] }, [FI],
+    ]);
+    assert.deepEqual((await checkTemplate(t)).problems, []);
+    return lines(await render(t, { xml: "<shop><o><n>1</n></o><o><n>2</n></o><o><n>3</n></o></shop>" })).map((l) => (typeof l === "string" ? l : l.map((r) => r.join("|")).filter(Boolean)));
+  };
+  assert.deepEqual(await shown(IF("/shop"), IF("/shop")), [["Head", "1", "2"], "Note", "End", ["a", "b"]]);
+  assert.deepEqual(await shown(NO, IF("/shop")), ["Note", "End", ["a", "b"]]);
+  assert.deepEqual(await shown(IF("/shop"), NO), [["Head", "1", "2"], "End"]);
+});
+
+test("the layout around the first tag that doesn't match", async () => {
+  const good: Block[] = [["Fine", IF("/shop")], ["x", FI]];
+  const { problems: [problem] } = await checkTemplate(template([...good, [LOOP, "a"], ...good, ["b", IF("/shop")], ["c", DONE], ["d", FI]]));
+  const summary = maskedSummary([{ problems: [problem!], outline: [], datasources: [], parameters: [] }]);
+  assert.deepEqual(summary.split("\n").slice(1).map((l) => l.trim().replace(/ (select|var)="[^"]*"/g, "")), [
+    "body: ... </wr:if>", "body: <wr:foreach> ...", "body: ... <wr:if>", "body: ... </wr:if>", "body: ... <wr:if>", "body: ... </wr:foreach>", "body: ... </wr:if>",
+  ]);
+});

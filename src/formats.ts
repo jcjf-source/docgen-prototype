@@ -137,6 +137,10 @@ export function toText(value: unknown): string {
  */
 export function parseFormat(spec: string): Record<string, string> {
   const out: Record<string, string> = {};
+  if (spec.trim() && !/(^|;)\s*(category|format|type|decimals|negformat|currency)\s*:/i.test(spec)) {
+    // The pattern on its own, such as format='#,##0.00' or format='dd/MM/yyyy HH:mm'.
+    return { format: spec.trim(), category: /[#0]/.test(spec) ? "number" : "date" };
+  }
   for (const piece of spec.split(";")) {
     const at = piece.indexOf(":");
     if (at > 0) out[piece.slice(0, at).trim()] ??= piece.slice(at + 1);

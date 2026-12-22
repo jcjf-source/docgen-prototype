@@ -395,13 +395,24 @@ export class Story {
       this.moveOut(marker, childOf(holder, marker), isClose);
     } else {
       const p = makeW(holder, "p");
-      this.putBeside(holder, p, marker, isClose);
+      this.putBeside(holder, p, marker, this.goesAfter(marker, holder, isClose));
       append(p, marker);
     }
   }
 
   private moveOut(marker: Element, wrapper: Element, isClose: boolean): void {
-    if (wrapper !== marker) this.putBeside(wrapper, marker, marker, isClose);
+    if (wrapper !== marker) this.putBeside(wrapper, marker, marker, this.goesAfter(marker, wrapper, isClose));
+  }
+
+  /**
+   * On which side of an element a tag inside it belongs. An 'if' in the last row of a table, with nothing after it, is
+   * about what follows the table. With something on both sides, the whole element goes with the tag's group.
+   */
+  private goesAfter(marker: Element, wrapper: Element, isClose: boolean): boolean {
+    const things = all(wrapper, (el) => el === marker || (isMarker(el) && !this.tag(el).group) || (isW(el, "r") && hasContent(el)));
+    const at = things.indexOf(marker);
+    const [hasBefore, hasAfter] = [at > 0, at < things.length - 1];
+    return hasBefore && hasAfter ? isClose : !hasAfter;
   }
 
   /** Put el before or after from. Markers that were moved out of the same element keep their order. */

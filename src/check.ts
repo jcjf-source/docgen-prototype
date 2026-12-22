@@ -9,7 +9,7 @@ import { DocgenError, errorMessage } from "./errors.ts";
 import { Formula } from "./formula.ts";
 import { hasWindwardTags, Package, storyParts } from "./package.ts";
 import { isPdf, pdfFieldNames } from "./pdf.ts";
-import { DRAWING_TAG, hasContent, isMarker, markerId, parseTags, Story, Tag, type Group } from "./tags.ts";
+import { DRAWING_TAG, hasContent, isMarker, isPaired, markerId, parseTags, Story, Tag, type Group } from "./tags.ts";
 
 export interface Problem {
   message: string;
@@ -61,28 +61,38 @@ export async function checkTemplate(data: Uint8Array): Promise<Checked> {
   };
 }
 
-/** The part of the outline from the first to the last tag that a message is about, with everything inside those. */
+/** The part of the outline that a message about tags that don't match up is about. */
 function around(outline: Outline[], message: string): Outline[] {
-  const named = new Set(parseTags(message).filter((t) => !t.closing).map((t) => t.raw));
-  let shortest: Outline[] = [];
-  const open: { raw: string; from: number }[] = [];
-  const spans: { raw: string; from: number; to: number }[] = [];
-  outline.forEach(({ tags }, line) => tags.forEach((tag) => {
-    if (!tag || !["if", "foreach", "switch", "link"].includes(tag.name)) return;
-    if (!tag.closing) return void open.push({ raw: tag.raw, from: line });
-    const at = open.findLastIndex((o) => o.raw.toLowerCase().startsWith(`<wr:${tag.name}`));
-    if (at >= 0) spans.push(...open.splice(at, 1).map((o) => ({ ...o, to: line })));
-  }));
-  spans.push(...open.map((o) => ({ ...o, to: o.from + 6 })));
-  for (const { raw, from, to } of spans) {
-    // The same tag can be in many places, and only some of them are wrong. The ones with other tags half inside are.
-    const crossed = spans.some((s) => (s.from < from && s.to >= from && s.to < to) || (s.from > from && s.from <= to && s.to > to) || s.to === s.from + 6);
-    if (!named.has(raw) || (!crossed && shortest.length)) continue;
-    const part = outline.slice(Math.max(from - 1, 0), Math.max(to, ...spans.filter((s) => s.from >= from && s.from <= to).map((s) => s.to)) + 2);
-    if (!shortest.length || part.length < shortest.length) shortest = part;
+  const named = parseTags(message);
+  const open: { tag: Tag; line: number }[] = [];
+  const groups: { raw: string; from: number; to: number }[] = [];
+  for (const [line, { tags }] of outline.entries()) {
+    for (const tag of tags) {
+      if (!tag || !isPaired(tag)) continue;
+      if (!tag.closing) {
+        open.push({ tag, line });
+        continue;
+      }
+      const at = open.findLastIndex((o) => o.tag.name === tag.name);
+      if (at !== open.length - 1 && named[0]?.closing) {
+        // This is the first tag that doesn't match: show where its own group and the one still open begin, and what follows.
+        const from = open[at < 0 ? open.length - 1 : at]?.line ?? line;
+        return shorten(outline.slice(Math.max(from - 1, 0), line + 1), outline.slice(line + 1, line + 9));
+      }
+      for (const o of at < 0 ? [] : open.splice(at)) groups.push({ raw: o.tag.raw, from: o.line, to: line });
+    }
   }
-  return shortest.slice(0, 25);
+  for (const o of open) groups.push({ raw: o.tag.raw, from: o.line, to: outline.length - 1 });
+  // The same tag can be in many places. For two tags that overlap, the place is where both are.
+  const [a = [], b] = named.filter((t) => !t.closing).map((t) => groups.filter((g) => g.raw === t.raw));
+  const places = a.flatMap((x) => (b ?? [x]).filter((y) => x.from <= y.to && y.from <= x.to).map((y) => ({ from: Math.min(x.from, y.from), to: Math.max(x.to, y.to) })));
+  const place = places.sort((x, y) => x.to - x.from - (y.to - y.from))[0];
+  return place ? shorten(outline.slice(Math.max(place.from - 1, 0), place.to + 1), outline.slice(place.to + 1, place.to + 3)) : [];
 }
+
+/** Leave out the middle of a long part. */
+const shorten = (part: Outline[], rest: Outline[]): Outline[] =>
+  (part.length > 24 ? [...part.slice(0, 10), { place: `(${part.length - 24} more)`, tags: [] }, ...part.slice(-14)] : part).concat(rest);
 
 async function checkPdf(data: Uint8Array): Promise<Checked> {
   const names = await pdfFieldNames(data);

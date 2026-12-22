@@ -37,6 +37,8 @@ test("conditions with a test after a variable, or written as XPath", async () =>
     "(string-length(/shop/order[1]/total) = 4) and (string-length(/shop/order[@code='B']/total) = 4)": "YY",
     "string-length(/shop/none) != 0 and string-length(/shop/order[total=0]/total) != 0": "NN",
     "/shop/order[2]/paid = 'true' and ${o.@code} = 'A'": "YN",
+    "/${o}[paid = 'true']": "NY",
+    "not(/${o}/paid = 'true')": "YN",
     // relative to the record of the loop
     "./item[@kind='y']": "NY",
     "string-length(./item[1]) = 3 and ./total > 5": "NY",
@@ -124,4 +126,14 @@ test("relative paths start at the record of the innermost loop", async () => {
   ]]);
   assert.deepEqual((await checkTemplate(t)).problems, []);
   assert.deepEqual(lines(await render(t, { xml: SHOP })), ["A:Ax 0.0trueA;B:By Bx 12.5falseA;"]);
+});
+
+test("format patterns without 'format:'", async () => {
+  const cases = [
+    ["type='NUMBER' format='###,##0.00'", "1234.5", "1,234.50"], ["format='#,##0.00;(#,##0.00)'", "-5", "(5.00)"], ["type='NUMBER' format='£#,##0'", "1234.4", "£1,234"],
+    ["type='DATE' format='dd/MM/yyyy HH:mm'", "2024-03-05T09:07:00", "05/03/2024 09:07"], ["format='d MMMM yyyy'", "2024-03-05", "5 March 2024"],
+  ];
+  for (const [format, value, shown] of cases) {
+    assert.deepEqual(lines(await render(template([[`<wr:out select='/a' ${format}/>`]]), { xml: `<a>${value}</a>` })), [shown], format);
+  }
 });
